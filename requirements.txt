@@ -1,0 +1,5 @@
+# 本插件**没有第三方依赖**。
+#
+# 只用标准库（asyncio / json / math / re / time / dataclasses）与 astrbot 自身 API。
+# 文件保留是为了和框架的插件规范一致（star_manager.py:358 检查 requirements.txt 是否存在），
+# 同时给后来的人一个明确答案：这里不需要装任何东西。

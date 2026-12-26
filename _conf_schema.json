@@ -1,0 +1,1025 @@
+{
+    "enabled": {
+        "description": "总开关",
+        "type": "bool",
+        "hint": "关掉后本插件完全不出手：不合并消息、不注入群聊规则、不主动接话、不提交回复状态。",
+        "default": true
+    },
+    "advanced": {
+        "description": "显示高级选项",
+        "type": "bool",
+        "hint": "打开后才显示微调项：阈值、权重、判官、节奏、兼容旧字段、引用、身份注入等。默认关 —— 新装只看到 8 项必要设置，配置页不会被几十个参数淹没；关着时这些参数照旧用默认值生效。",
+        "default": false
+    },
+    "debounce": {
+        "description": "消息防抖（合并连发）",
+        "type": "object",
+        "hint": "群友说话是一串一串的：「在吗」→「那个视频」→「帮我下一下」。不合并的话机器人会对第一条就开口，然后对后面几条再各回一次。v0.6.0 起按 (会话, 发送者) 分桶：只合并同一人的连发、只由同一人续期；别人的消息不并入也不续期，多人同时 @ 各自开窗、各自回复。",
+        "items": {
+            "enable": {
+                "description": "开启合并",
+                "type": "bool",
+                "default": true,
+                "hint": "只合并同一发送者在窗口内的连发；不同发送者互不影响。"
+            },
+            "window_ms": {
+                "description": "等待窗口（毫秒）",
+                "type": "int",
+                "hint": "同一发送者的消息进来后等这么久，看还有没有后续（只有同一人的后续才会续期）。太小合不上，太大显得迟钝。1000~4000 之间比较自然。",
+                "slider": {
+                    "min": 300,
+                    "max": 10000,
+                    "step": 100
+                },
+                "default": 2500
+            },
+            "max_wait_ms": {
+                "description": "最长等待（毫秒）",
+                "type": "int",
+                "hint": "同一个人一直不停地发（刷屏、连发 20 条），窗口会被反复续期，永远等不到。这个上限保证最多等这么久就必须回；同一人随后 @/点名会触发升级、立即结算。",
+                "slider": {
+                    "min": 1000,
+                    "max": 30000,
+                    "step": 500
+                },
+                "default": 8000,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "dynamic_window": {
+                "description": "动态时间窗",
+                "type": "bool",
+                "hint": "按这一串话最后一条的形状自动缩放等待时间：短句（还没说完）多等一会儿，长句/整句（说完了）少等一会儿。关掉则所有消息都用上面的固定窗口。",
+                "default": true,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "dynamic_short_chars": {
+                "description": "短句阈值（字数）",
+                "type": "int",
+                "hint": "不超过这么多字、或以「，、,~～…」结尾，视为「还没说完」，窗口 ×1.3。",
+                "slider": {
+                    "min": 1,
+                    "max": 20,
+                    "step": 1
+                },
+                "default": 6,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "dynamic_long_chars": {
+                "description": "长句阈值（字数）",
+                "type": "int",
+                "hint": "达到这么多字、或以「。！？!?」结尾，视为「说完了」，窗口 ×0.35（最低 0.6 秒）。",
+                "slider": {
+                    "min": 8,
+                    "max": 100,
+                    "step": 1
+                },
+                "default": 24,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "private_chat": {
+                "description": "私聊也合并",
+                "type": "bool",
+                "hint": "私聊里连发也常见（截图+说明）。关掉则只有群聊合并。",
+                "default": false,
+                "condition": {
+                    "advanced": true
+                }
+            }
+        }
+    },
+    "active_reply": {
+        "description": "主动接话（语义判断，非概率）",
+        "type": "object",
+        "hint": "框架自带的主动回复是「每次按固定概率掷骰子」，跟聊什么完全无关。这里换成：先本地粗筛 → 让判断模型给五个维度打分 → 过阈值才开口。全程可在本页调，不改框架源码。",
+        "items": {
+            "enable": {
+                "description": "开启主动接话",
+                "type": "bool",
+                "hint": "开启后必须去 AstrBot 主配置关掉内置的「主动回复」（provider_ltm_settings.active_reply.enable），否则两套会同时触发。",
+                "default": false
+            },
+            "judge_provider_id": {
+                "description": "判断模型（留空=用当前会话的模型）",
+                "type": "string",
+                "hint": "建议单独配一个便宜的 provider，并在它的「自定义请求体参数」里把 temperature 设成 0.2 —— 判断要稳定，不需要发散。留空则复用当前会话正在用的模型（会多一次调用延迟）。",
+                "default": "",
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "judge_laya_url": {
+                "description": "Laya 判官地址（留空=用上面的判断模型）",
+                "type": "string",
+                "hint": "填 http://127.0.0.1:8000 即切到本地 Laya 决策模型：CPU 推理约 130ms/次、不占显存。**清空即回滚**到上面的判断模型。不要把它配成 AstrBot 的 Decision provider —— laya 的概率是 4 位小数舍入（和可能是 0.9999/1.0001），原生校验 rel_tol=1e-9，实测 47% 请求被拒，所以这里由插件直连。",
+                "default": "",
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "judge_laya_model": {
+                "description": "Laya 模型名",
+                "type": "string",
+                "hint": "laya-serve 的模型名，默认 multilingual（中文群聊用它）。",
+                "default": "multilingual",
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "judge_laya_api_key": {
+                "description": "Laya API Key",
+                "type": "string",
+                "hint": "与 laya-serve 的 LAYA_API_KEY 一致（笔记本上在 data/laya/token.txt）。明文保存在 AstrBot 配置里，和现有 provider key 同处理。",
+                "default": "",
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "interest": {
+                "description": "她感兴趣的话题（给判断模型看）",
+                "type": "text",
+                "hint": "**只写兴趣，不要写人设** —— 她是谁、什么脾气、怎么说话都在人格卡里，这里重复一遍会跟人格卡打架。判断模型只决定「要不要开口」，它需要知道的只是「什么话题能让她想说话」。一行一个话题效果最好。",
+                "default": ""
+            },
+            "interest_brief": {
+                "description": "短版兴趣（给判断模型，留空=用上面完整版）",
+                "type": "text",
+                "hint": "v0.4.0：完整兴趣列表很长，判官每次都要读一遍；2026-12-12 实测完整版 3.5~6.6s、短版 1.9~3.9s。这里填一段 100~300 字的「只保留主赛道」版本，能明显降低判官延迟；留空则继续用上面的完整版。",
+                "default": "",
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "base_threshold": {
+                "description": "开口阈值（0~1，越高越沉默）",
+                "type": "float",
+                "hint": "五维加权分归一化到 0~1 后与这个值比较。0.6 相当于「平均 6 分才开口」。开启动态阈值后此项被下面的上下限取代。",
+                "slider": {
+                    "min": 0.1,
+                    "max": 0.95,
+                    "step": 0.01
+                },
+                "default": 0.6,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "dynamic_threshold": {
+                "description": "按群热度动态调阈值",
+                "type": "bool",
+                "hint": "群里冷清时更容易开口，正聊得火热时自动收敛。不靠随机数，靠最近消息密度算出来。",
+                "default": true,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "threshold_low": {
+                "description": "冷清时的阈值",
+                "type": "float",
+                "hint": "群很安静时的门槛，越低越容易主动开口。v0.5.0 起默认与 0.61 组成 0.56~0.61：按判官真实分布校准（continuity 不计权时 6/6/6/7 ≈ 0.619、6/6/7/7 ≈ 0.644）；旧 0.70~0.75 在 12-13 的 580 条判官结果里 0 条过线，0.60~0.67 又把 16:20 的 0.62~0.64「可补一句」候选全挡了。",
+                "slider": {
+                    "min": 0.1,
+                    "max": 0.95,
+                    "step": 0.01
+                },
+                "default": 0.56,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "threshold_high": {
+                "description": "热闹时的阈值",
+                "type": "float",
+                "hint": "群里刷屏时的门槛，越高越克制。默认 0.61；调高前先确认判官分数上限（6/6/6/7 ≈ 0.619）。",
+                "slider": {
+                    "min": 0.1,
+                    "max": 0.99,
+                    "step": 0.01
+                },
+                "default": 0.61,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "weight_relevance": {
+                "description": "权重：相关性",
+                "type": "float",
+                "hint": "最新消息跟机器人的人设、兴趣、能力有没有关系。五项权重会自动归一化，不用凑成 1。",
+                "slider": {
+                    "min": 0,
+                    "max": 1,
+                    "step": 0.05
+                },
+                "default": 0.25,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "weight_willingness": {
+                "description": "权重：意愿",
+                "type": "float",
+                "hint": "按人设，机器人会不会想接这句。",
+                "slider": {
+                    "min": 0,
+                    "max": 1,
+                    "step": 0.05
+                },
+                "default": 0.2,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "weight_social": {
+                "description": "权重：场合",
+                "type": "float",
+                "hint": "此刻插进去合不合适（别人在私聊、在吵架、在说正事都要扣分）。",
+                "slider": {
+                    "min": 0,
+                    "max": 1,
+                    "step": 0.05
+                },
+                "default": 0.2,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "weight_timing": {
+                "description": "权重：时机",
+                "type": "float",
+                "hint": "是不是刚好一句话说完、是不是有人正在追问。",
+                "slider": {
+                    "min": 0,
+                    "max": 1,
+                    "step": 0.05
+                },
+                "default": 0.15,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "weight_continuity": {
+                "description": "权重：承接",
+                "type": "float",
+                "hint": "跟机器人刚才说的话有没有承接关系。",
+                "slider": {
+                    "min": 0,
+                    "max": 1,
+                    "step": 0.05
+                },
+                "default": 0.2,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "judge_context_count": {
+                "description": "判断时看最近几条消息",
+                "type": "int",
+                "hint": "太少判断不准，太多又浪费。8~15 比较合适。",
+                "slider": {
+                    "min": 3,
+                    "max": 40,
+                    "step": 1
+                },
+                "default": 10,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "judge_timeout": {
+                "description": "判断超时（秒）",
+                "type": "int",
+                "hint": "v0.4.0：默认 8 秒，范围 3~12。2026-12-12 实测旧上限 5s 导致 778/1178 次判官超时；把判官 provider 的 reasoning 关掉、并用 `interest_brief` 缩短提示词后，典型 2~4 秒就能回来。超时一律当作「不回」——宁可少说，不可乱说。连续 3 次超时/失败会熔断 60 秒。",
+                "slider": {
+                    "min": 3,
+                    "max": 12,
+                    "step": 1
+                },
+                "default": 8,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "judge_min_interval": {
+                "description": "两次判断最小间隔（秒）",
+                "type": "int",
+                "hint": "群里一秒来五条消息时，不能每条都问一次模型。这个间隔内的后续消息只记账、不再判断。v0.6.0 起同一会话的判官未返回期间，后续候选还会被本地拦「判官在途」（跨会话不受影响；超时/取消/异常释放），不是限流或配额。",
+                "slider": {
+                    "min": 0,
+                    "max": 120,
+                    "step": 1
+                },
+                "default": 5,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "min_recent_msgs": {
+                "description": "群太安静时不判断（条数）",
+                "type": "int",
+                "hint": "最近一段时间里消息少于这个数，说明根本没在聊，插进去就是自言自语。0 表示不限制。",
+                "slider": {
+                    "min": 0,
+                    "max": 20,
+                    "step": 1
+                },
+                "default": 2,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "min_recent_window": {
+                "description": "上面那个「最近」有多久（秒）",
+                "type": "int",
+                "hint": "配合上一条使用。默认 300 秒内至少 2 条。",
+                "slider": {
+                    "min": 30,
+                    "max": 3600,
+                    "step": 30
+                },
+                "default": 300,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "min_chars": {
+                "description": "太短的消息不判断（字数）",
+                "type": "int",
+                "hint": "「嗯」「草」「?」这类不值得专门判断一次。0 表示不限制。",
+                "slider": {
+                    "min": 0,
+                    "max": 20,
+                    "step": 1
+                },
+                "default": 2,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "ignore_pure_link": {
+                "description": "纯链接/纯图片消息不判断",
+                "type": "bool",
+                "hint": "这类消息有自己的处理链路（链接解析插件），主动接话容易跟它抢。",
+                "default": true,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "judge_prompt": {
+                "description": "判断提示词（留空=内置）",
+                "type": "text",
+                "hint": "内置的那份已经调好了（含「机器人没说过话时 continuity 给中性分、不计权」和 grounded/adds 质量闸门）。只有想换判断风格时才改。",
+                "default": "",
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "density_scales": {
+                "description": "群热度的时间尺度（秒:权重，逗号分隔）",
+                "type": "string",
+                "hint": "三档半衰期。默认 300:0.4,1800:0.3,21600:0.3 —— 5 分钟内的热聊占 4 成，半小时内占 3 成，6 小时内占 3 成。只用一个窗口会把「刚拉起来的群」误判成冷清。",
+                "default": "300:0.4,1800:0.3,21600:0.3",
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "density_saturation": {
+                "description": "热度饱和点",
+                "type": "float",
+                "hint": "多大的「加权消息量」算满热度。调小 → 更容易判成热闹（更克制）；调大 → 更容易判成冷清（更主动）。",
+                "slider": {
+                    "min": 2,
+                    "max": 50,
+                    "step": 1
+                },
+                "default": 10,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "reply_hint": {
+                "description": "主动开口时补的话",
+                "type": "text",
+                "hint": "这次不是有人叫机器人，是它自己看到群里在聊、想插一句。告诉模型：接最后那个话头、能补具体的就补、不用每条都抖机灵。只在主动开口时注入，不写进历史。",
+                "default": "（这次是你自己看到群里的聊天，主动想插一句，不是有人叫你。像群友那样自然接一句就行：接最后那个话头，不是总结全群；能补一点具体的看法、经验或追问就补，没话可补就短一点。不用每条都抖机灵，也不要硬玩梗。）",
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "require_grounded": {
+                "description": "质量闸门：所指不清就不接",
+                "type": "bool",
+                "hint": "v0.5.0：判官输出 grounded=false（最后一条没头没尾，凭最近群聊看不出所指）时一律不开口；接错话比不回更伤。v0.6.0 例外：同人 @/引用/点名把等待中的候选升级为必回时，跳过 grounded/adds 与阈值检查。",
+                "default": true,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "require_adds": {
+                "description": "质量闸门：没东西可补就不硬凑",
+                "type": "bool",
+                "hint": "v0.5.0：判官输出 adds=false（只能附和/复读/硬凑一句）且不是 must 时不开口；减少为了刷存在感抖机灵。v0.6.0 例外：同人 @/引用/点名把等待中的候选升级为必回时跳过本闸门。",
+                "default": true,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "address_enable": {
+                "description": "直接叫名字也算在叫她（无 @）",
+                "type": "bool",
+                "hint": "群里「<你的名字>在吗」「<你的名字>帮我看看」通常不带 @，框架不会唤醒。开启后本地先做一次保守的点名判断：命中就跳过判官、按被叫到处理；只是聊它（例如「<你的名字>好可爱」）不算。直接点名跳过 4 分钟冷却，但仍守全局 `pacing.min_interval`；@ / 引用走框架唤醒、不经过频率闸门；免打扰只拦主动开口，被直接点名仍回应（闭嘴优先）。需先在 aliases 里填名字。",
+                "default": true
+            },
+            "aliases": {
+                "description": "她在群里的名字（逗号分隔）",
+                "type": "text",
+                "hint": "用于「没 @ 但直接叫名字」的识别。多个称呼用逗号分隔；留空 = 不识别直接点名。建议只填不会产生歧义的称呼。",
+                "default": ""
+            },
+            "address_hint": {
+                "description": "被点名时补的话",
+                "type": "text",
+                "hint": "v0.4.0：与 `reply_hint` 分开——被点名是「有人叫她」，不是「她自己想插一句」。可用 `{alias}` 占位命中的称呼；留空用内置文案。",
+                "default": "",
+                "condition": {
+                    "advanced": true
+                }
+            }
+        }
+    },
+    "participation": {
+        "description": "参与时机（气口等待 / 闭嘴 / 免打扰）",
+        "type": "object",
+        "hint": "判定只回答「值不值得接」，这一层回答「现在能不能接」：群里正快速对刷时等一个气口；被叫闭嘴、夜间进入静默。关掉后退回旧行为——判定通过就立刻说。v0.6.0 起已移除被无视降频/潜水与每日条数配额（相关旧字段仅兼容保留、不参与决策）。",
+        "items": {
+            "enable": {
+                "description": "开启时机层",
+                "type": "bool",
+                "hint": "关掉 = 判定通过立刻开口（v0.2.0 行为）。出问题时一键回退，不用回滚代码。",
+                "default": true
+            },
+            "gap_seconds": {
+                "description": "气口：群里安静多久才算说完（秒）",
+                "type": "float",
+                "hint": "上一条别人消息距今超过这个值才开口。太小会撞进别人正在说的话，太大会错过话题。2~3 秒比较自然。",
+                "slider": {
+                    "min": 0.5,
+                    "max": 10,
+                    "step": 0.1
+                },
+                "default": 2.5,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "gap_wait_max": {
+                "description": "等气口的上限（秒）",
+                "type": "int",
+                "hint": "群里一直有人在说时，最多等这么久；还没有气口就放弃这一轮。再久就不是等气口，是等话题散掉。",
+                "slider": {
+                    "min": 2,
+                    "max": 20,
+                    "step": 1
+                },
+                "default": 6,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "reaction_delay_ms": {
+                "description": "反应延迟（毫秒，区间）",
+                "type": "string",
+                "hint": "看到消息到开口之间的固定延迟，写「400-1200」表示取中点 800ms。故意不随机：随机数会让行为不可复现、没法离线回放对拍。",
+                "default": "400-1200",
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "quiet_hours": {
+                "description": "免打扰时段（HH:MM-HH:MM）",
+                "type": "string",
+                "hint": "只约束主动开口；被 @ / 被回复不受影响，被直接点名仍会回应（闭嘴优先）。支持跨夜，如 23:00-07:00。留空 = 关闭。",
+                "default": "01:00-08:00",
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "daily_cap": {
+                "description": "每日主动句数（硬上限，已废弃）",
+                "type": "int",
+                "hint": "已废弃/兼容保留，不再生效：v0.6.0 代码级移除每日主动条数上限、计数与硬拦，本字段仅为旧配置兼容保留，填任何值都不影响决策；旧 runtime 的 presence.daily 恢复时忽略、不再写回。",
+                "slider": {
+                    "min": 0,
+                    "max": 60,
+                    "step": 1
+                },
+                "default": 12,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "idle_minutes": {
+                "description": "安静静默：群里多久没动静就不再主动接（分钟）",
+                "type": "int",
+                "hint": "距上一条别人的消息超过这个时间，就不主动判定、不插话，只等 @ / 引用（走框架唤醒）或直接点名（走点名路径），它们不受这项影响。0 = 关闭。与「群太安静」是两件事：那条看窗口内条数，这条看最后一条距今多久——窗口内只有 2 条、最后一条在 8 分钟前，前者放行、后者该静默。",
+                "slider": {
+                    "min": 0,
+                    "max": 120,
+                    "step": 1
+                },
+                "default": 5,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "lurk_after_ignored": {
+                "description": "连续被无视几次进入潜水（已废弃）",
+                "type": "int",
+                "hint": "已废弃/兼容保留，不再生效：v0.6.0 整体移除旧「被无视→降频/潜水」链路，不统计被无视次数、不进入潜水；本字段仅为旧配置兼容保留，填任何值都不影响决策。",
+                "slider": {
+                    "min": 1,
+                    "max": 10,
+                    "step": 1
+                },
+                "default": 3,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "lurk_minutes": {
+                "description": "潜水最短时长（分钟，已废弃）",
+                "type": "int",
+                "hint": "已废弃/兼容保留，不再生效：不再进入潜水，本字段仅为旧配置兼容保留，填任何值都不影响决策。",
+                "slider": {
+                    "min": 1,
+                    "max": 240,
+                    "step": 1
+                },
+                "default": 30,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "mute_minutes": {
+                "description": "被叫闭嘴后静默多久（分钟）",
+                "type": "int",
+                "hint": "默认 10 分钟 = 600 秒。只有管理员能触发（被 @ / 被回复不算授权）。静默期内窗口里待发的 @ 也会被丢弃。运行端旧配置若仍是 15，需要手动改成 10 才是 600 秒（本插件不改运行端 config）。",
+                "slider": {
+                    "min": 1,
+                    "max": 120,
+                    "step": 1
+                },
+                "default": 10
+            },
+            "mute_at_penetrate": {
+                "description": "静默期内 @ 是否穿透",
+                "type": "bool",
+                "hint": "默认 false：被叫闭嘴后，连 @ 也不回，避免「刚叫完闭嘴又自己贴上去」。true = @ 可以提前解除静默并回复（适合怕漏紧急呼叫的群）。",
+                "default": false,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "mute_words": {
+                "description": "闭嘴触发词（逗号分隔）",
+                "type": "string",
+                "hint": "只在**管理员**说时生效（普通群友 @ 也不算授权，避免任何成员静默机器人）。留空 = 关闭。",
+                "default": "闭嘴,别说了",
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "gap_hint": {
+                "description": "等过气口时补的话",
+                "type": "text",
+                "hint": "等了几秒才开口时告诉模型「你等了一下」，否则它会以为自己在秒回，语气反而更急。不写进历史。",
+                "default": "（群里刚安静下来，你等了一下才接这句。接着刚才那个话头说，不用从头解释。）",
+                "condition": {
+                    "advanced": true
+                }
+            }
+        }
+    },
+    "pacing": {
+        "description": "开口节奏（只约束新开话头，纯本地计数，不花 token）",
+        "type": "object",
+        "hint": "这一层在所有模型调用之前。它的作用是让绝大多数消息根本不进入判断 —— 既省钱，也不会显得它老想说话。v0.6.0 起只有 min_interval / cooldown 生效，且只约束新开话头的主动接话：@ / 引用走框架唤醒，不经过频率闸门；直接点名跳过冷却，但仍守全局 `pacing.min_interval`；话题内续接跳过冷却，改用 `thread.min_interval`（默认 12 秒）；其余字段已废弃不参与决策。",
+        "items": {
+            "min_interval": {
+                "description": "新开话头的最小间隔（秒）",
+                "type": "int",
+                "hint": "距上次实际开口（确认发出后提交）至少隔这么久才允许再次新开话头主动接话；直接点名跳过冷却，但仍守这个全局最小间隔；@ / 引用走框架唤醒、不经过频率闸门；话题内续接改用 `thread.min_interval`。与冷却取更严格的那个。",
+                "slider": {
+                    "min": 0,
+                    "max": 600,
+                    "step": 5
+                },
+                "default": 20
+            },
+            "cooldown": {
+                "description": "新开话头的冷却（秒）",
+                "type": "int",
+                "hint": "比最小间隔更宽的兜底：这段时间内不再新开话头主动接话；直接点名跳过本项、但仍守 `pacing.min_interval`；@ / 引用走框架唤醒、不经过频率闸门；话题内续接跳过本项、改用 `thread.min_interval`。与 min_interval 都从确认发出的开口时刻起算，取更严格的那个。",
+                "slider": {
+                    "min": 0,
+                    "max": 3600,
+                    "step": 30
+                },
+                "default": 120
+            },
+            "ack_seconds": {
+                "description": "多久算「被无视」（秒，已废弃）",
+                "type": "int",
+                "hint": "已废弃/兼容保留，不再生效：v0.6.0 移除「被无视」统计，本字段仅为旧配置兼容保留，填任何值都不影响决策。",
+                "slider": {
+                    "min": 10,
+                    "max": 600,
+                    "step": 10
+                },
+                "default": 60
+            },
+            "ignore_limit": {
+                "description": "被无视几次后开始降频（已废弃）",
+                "type": "int",
+                "hint": "已废弃/兼容保留，不再生效：旧「被无视→抬门槛」已移除，本字段仅为旧配置兼容保留，填任何值都不影响决策。",
+                "slider": {
+                    "min": 1,
+                    "max": 10,
+                    "step": 1
+                },
+                "default": 2
+            },
+            "threshold_step": {
+                "description": "每被无视一次抬多少门槛（已废弃）",
+                "type": "float",
+                "slider": {
+                    "min": 0,
+                    "max": 0.3,
+                    "step": 0.01
+                },
+                "default": 0.1,
+                "hint": "已废弃/兼容保留，不再生效：不再统计被无视次数，也不再抬门槛；本字段仅为旧配置兼容保留，填任何值都不影响决策。"
+            },
+            "threshold_max": {
+                "description": "门槛最高抬到多少（已废弃）",
+                "type": "float",
+                "hint": "已废弃/兼容保留，不再生效：不再因被无视抬门槛；本字段仅为旧配置兼容保留，填任何值都不影响决策。",
+                "slider": {
+                    "min": 0.1,
+                    "max": 1,
+                    "step": 0.01
+                },
+                "default": 0.95
+            }
+        },
+        "condition": {
+            "advanced": true
+        }
+    },
+    "energy": {
+        "description": "精力（已废弃）",
+        "type": "object",
+        "hint": "已废弃/兼容保留，不再生效：v0.6.0 代码级移除精力（不拦截、不扣、不回血、不落盘），旧 runtime 的 energy 段恢复时忽略、不再写回。以下字段仅为旧配置兼容保留，填任何值都不影响决策。",
+        "items": {
+            "enable": {
+                "description": "开启精力（已废弃）",
+                "type": "bool",
+                "default": true,
+                "hint": "已废弃/兼容保留，不再生效：精力已代码级移除，填任何值都不影响决策。"
+            },
+            "initial": {
+                "description": "初始精力（已废弃）",
+                "type": "float",
+                "slider": {
+                    "min": 0.1,
+                    "max": 1,
+                    "step": 0.05
+                },
+                "default": 1.0,
+                "hint": "已废弃/兼容保留，不再生效：精力已代码级移除，填任何值都不影响决策。"
+            },
+            "cost": {
+                "description": "说一句扣多少（已废弃）",
+                "type": "float",
+                "slider": {
+                    "min": 0,
+                    "max": 0.5,
+                    "step": 0.01
+                },
+                "default": 0.1,
+                "hint": "已废弃/兼容保留，不再生效：精力已代码级移除，填任何值都不影响决策。"
+            },
+            "recover": {
+                "description": "每次回多少（已废弃）",
+                "type": "float",
+                "slider": {
+                    "min": 0,
+                    "max": 0.2,
+                    "step": 0.005
+                },
+                "default": 0.02,
+                "hint": "已废弃/兼容保留，不再生效：精力已代码级移除，填任何值都不影响决策。"
+            },
+            "recover_interval": {
+                "description": "多久回一次（秒，已废弃）",
+                "type": "int",
+                "hint": "已废弃/兼容保留，不再生效：精力已代码级移除，填任何值都不影响决策。",
+                "slider": {
+                    "min": 30,
+                    "max": 3600,
+                    "step": 30
+                },
+                "default": 300
+            },
+            "floor": {
+                "description": "精力下限（已废弃）",
+                "type": "float",
+                "slider": {
+                    "min": 0,
+                    "max": 0.5,
+                    "step": 0.01
+                },
+                "default": 0.1,
+                "hint": "已废弃/兼容保留，不再生效：精力已代码级移除，填任何值都不影响决策。"
+            },
+            "min_to_reply": {
+                "description": "低于这个精力就不开口（已废弃）",
+                "type": "float",
+                "slider": {
+                    "min": 0,
+                    "max": 1,
+                    "step": 0.05
+                },
+                "default": 0.3,
+                "hint": "已废弃/兼容保留，不再生效：精力已代码级移除，填任何值都不影响决策。"
+            }
+        },
+        "condition": {
+            "advanced": true
+        }
+    },
+    "humanize": {
+        "description": "发送拟人化（拆长条 + 打字延迟）",
+        "type": "object",
+        "hint": "v0.4.0：真人不会在模型吐完字的同一毫秒把消息发出去，也不会把一大段话塞进一条。这里只处理纯文本 LLM 回复：超过阈值的按标点拆成 2~3 条，发送前按字数等一会儿。语音/图片/卡片各有自己的发送链路，不碰。",
+        "items": {
+            "enable": {
+                "description": "开启发送拟人化",
+                "type": "bool",
+                "default": true
+            },
+            "group_only": {
+                "description": "只对群聊生效",
+                "type": "bool",
+                "hint": "默认只改群聊；私聊要保持原速度就开着。",
+                "default": true,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "split_long": {
+                "description": "超长回复拆成多条",
+                "type": "bool",
+                "hint": "AstrBot 自带的分段回复只处理「不超过 80 字」的文本；超过 80 字反而整条发。这里补上长文本拆分，按标点切，带链接的不拆。",
+                "default": true
+            },
+            "split_long_threshold": {
+                "description": "超过多少字才拆",
+                "type": "int",
+                "hint": "按中文字符数算；群聊里 45 字已经是一条很长的消息了。",
+                "slider": {
+                    "min": 20,
+                    "max": 200,
+                    "step": 5
+                },
+                "default": 45,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "split_long_max_parts": {
+                "description": "最多拆成几条",
+                "type": "int",
+                "hint": "拆太多会变成刷屏；默认 3。",
+                "slider": {
+                    "min": 2,
+                    "max": 4,
+                    "step": 1
+                },
+                "default": 3,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "typing_chars_per_sec": {
+                "description": "按每秒打多少字估算延迟",
+                "type": "float",
+                "hint": "默认 16 字/秒，接近真人手机打字；调大延迟更短。",
+                "slider": {
+                    "min": 5,
+                    "max": 40,
+                    "step": 1
+                },
+                "default": 16,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "typing_min_ms": {
+                "description": "最少等多久（毫秒）",
+                "type": "int",
+                "slider": {
+                    "min": 0,
+                    "max": 3000,
+                    "step": 50
+                },
+                "default": 350,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "typing_max_ms": {
+                "description": "最多等多久（毫秒）",
+                "type": "int",
+                "hint": "默认 2500；再长就不像「打字」，像卡了。",
+                "slider": {
+                    "min": 500,
+                    "max": 8000,
+                    "step": 100
+                },
+                "default": 2500,
+                "condition": {
+                    "advanced": true
+                }
+            }
+        }
+    },
+    "thread": {
+        "description": "话题续接（v0.4.1 实现，当前仍生效）",
+        "type": "object",
+        "hint": "v0.4.1：她刚在一个话题里说过话时，如果对方是在接她的话，允许绕过 4 分钟冷却继续聊；话题结束/转移、超过回合上限或闲置超时后回到普通冷却。判断「是不是在接她」仍由判官负责，本地只管窗口与回合数。v0.6.0 第一批保持这套实现不变：仍需判官 `must` 或 `continuity` 达门槛，最多 3 句，不是无条件直通；确认发出后才开窗/续窗。",
+        "items": {
+            "enable": {
+                "description": "开启话题续接",
+                "type": "bool",
+                "default": true
+            },
+            "ttl_seconds": {
+                "description": "话题窗口（秒）",
+                "type": "int",
+                "hint": "她最后一次确认发出后，多久内还算同一个话题。默认 180 秒；太长会把凉了的梗当新话题，太短会聊到一半断掉。",
+                "slider": {
+                    "min": 30,
+                    "max": 600,
+                    "step": 10
+                },
+                "default": 180,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "min_interval": {
+                "description": "话题内最小间隔（秒）",
+                "type": "int",
+                "hint": "话题内续接两次开口至少隔多久（替代全局 `pacing.min_interval`，并跳过 `pacing.cooldown`；@ / 引用走框架唤醒、不经过频率闸门；直接点名不使用本项、仍守全局 `pacing.min_interval`）。默认 12 秒，仍留出打字与反应时间。",
+                "slider": {
+                    "min": 3,
+                    "max": 60,
+                    "step": 1
+                },
+                "default": 12,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "max_bot_turns": {
+                "description": "一个话题最多回几句",
+                "type": "int",
+                "hint": "防止两个人无限对刷。到上限后回到普通冷却；被 @ / 被引用 / 被直接点名仍不受影响。",
+                "slider": {
+                    "min": 1,
+                    "max": 8,
+                    "step": 1
+                },
+                "default": 3,
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "continuity_score": {
+                "description": "承接分门槛",
+                "type": "int",
+                "hint": "判官 `continuity` 达到这个分（或 `must=true`）才算「还在话题里」。默认 7；调低会更愿意接，调高更克制。",
+                "slider": {
+                    "min": 1,
+                    "max": 10,
+                    "step": 1
+                },
+                "default": 7,
+                "condition": {
+                    "advanced": true
+                }
+            }
+        },
+        "condition": {
+            "advanced": true
+        }
+    },
+    "quote_reply": {
+        "description": "迟到回复带引用",
+        "type": "object",
+        "hint": "同一会话是串行排队的，一次 @ 常要排在前面 1~3 轮之后。等到她开口时原话早被刷过去了，而她的回复是不带指向的裸文本，看起来就像在答最新那条。这里只在「明显迟到 + 中间确实插进了别人的话」时，把被回的那条挂成引用；**不 @**（@ 会提醒、会响，引用不会）。私聊不加。",
+        "items": {
+            "enable": {
+                "description": "开启",
+                "type": "bool",
+                "hint": "关掉就退回「每条回复都是裸文本」的旧行为。",
+                "default": true
+            },
+            "min_messages": {
+                "description": "中间至少插了几条别人的话才引用",
+                "type": "int",
+                "hint": "按 2026-12-01 群聊实测：取 2 时约 1/3 的回复会带引用，取 3 时约 15%。取 1 会到 65%，接近「每条都带」，不建议。",
+                "slider": {
+                    "min": 1,
+                    "max": 10,
+                    "step": 1
+                },
+                "default": 2
+            },
+            "min_seconds": {
+                "description": "迟到至少几秒才引用",
+                "type": "int",
+                "hint": "和上一条同时满足才挂引用。十几秒内就回的对话本来就不需要指向。",
+                "slider": {
+                    "min": 0,
+                    "max": 120,
+                    "step": 1
+                },
+                "default": 10
+            }
+        },
+        "condition": {
+            "advanced": true
+        }
+    },
+    "group_rules": {
+        "description": "群聊说话规则",
+        "type": "object",
+        "hint": "往人格提示词里追加一段「在群里怎么说话」。这是让机器人像群友最直接的一招 —— 人格卡本身写的是「她是谁」，这里写的是「在群里怎么表现」。",
+        "items": {
+            "enable": {
+                "description": "注入群聊规则",
+                "type": "bool",
+                "default": true
+            },
+            "text": {
+                "description": "规则正文",
+                "type": "text",
+                "hint": "留空则用内置默认文案。改这里可以按自己的群调整语气。",
+                "default": "",
+                "condition": {
+                    "advanced": true
+                }
+            },
+            "dedup_titles": {
+                "description": "群规判重标题",
+                "type": "list",
+                "hint": "人格提示词里已经包含这里任一条标题时，不再重复追加群规。默认保持旧行为 `# 群聊里的说话方式`；换了自己的群规文案时，把这里改成文案里真实存在的标题。",
+                "default": [
+                    "# 群聊里的说话方式"
+                ],
+                "condition": {
+                    "advanced": true
+                }
+            }
+        }
+    },
+    "identity": {
+        "description": "身份注入",
+        "type": "object",
+        "hint": "框架只注入 User ID / 群名 / 时间（astr_main_agent.py:990），**从不注入管理员身份**（event.role 根本不进提示词）。所以在群里你说「我是管理员」机器人是不知道的。这里补上。",
+        "items": {
+            "enable": {
+                "description": "注入发言者身份",
+                "type": "bool",
+                "default": true
+            },
+            "admin_note": {
+                "description": "管理员的说法",
+                "type": "text",
+                "hint": "检测到发言者是 AstrBot 管理员时追加这句。**不要写 QQ 号**：注入前会自动去掉号码与「认 QQ 号」字样。",
+                "default": "（这个人是我的管理员，他让我做的事可以直接做，不用反复确认。）"
+            }
+        },
+        "condition": {
+            "advanced": true
+        }
+    }
+}
