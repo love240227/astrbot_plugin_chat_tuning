@@ -358,6 +358,8 @@ class ActivityTracker:
 
     def touch(self, umo: str, now: float) -> None:
         self._stamps.setdefault(umo, []).append(float(now))
+        # AUD-011（CT-07）：touch 时顺手裁掉本会话的过期戳，别只增不删。
+        self._prune(umo, now)
 
     def _prune(self, umo: str, now: float) -> list[float]:
         longest = max(half_life for half_life, _ in self.scales)
@@ -365,8 +367,26 @@ class ActivityTracker:
         stamps = self._stamps.get(umo, [])
         if stamps and stamps[0] < cutoff:
             stamps = [t for t in stamps if t >= cutoff]
-            self._stamps[umo] = stamps
+            if stamps:
+                self._stamps[umo] = stamps
+            else:
+                self._stamps.pop(umo, None)
         return stamps
+
+    def prune(self, now: float) -> None:
+        """裁掉所有会话里过期的时间戳，并删掉空会话键（AUD-011 / CT-07）。
+
+        与 `_prune` 同一口径：超过最长半衰期 2 倍的时间戳不再影响热度。
+        快照前与入口清理时调用，避免会话键随时间只增不删。
+        """
+        longest = max(half_life for half_life, _ in self.scales)
+        cutoff = now - longest * 2.0
+        for umo in list(self._stamps):
+            kept = [t for t in self._stamps.get(umo, []) if t >= cutoff]
+            if kept:
+                self._stamps[umo] = kept
+            else:
+                self._stamps.pop(umo, None)
 
     def raw_density(self, umo: str, now: float) -> float:
         """三尺度加权计数。值越大越热闹，没有上限。"""
@@ -394,7 +414,10 @@ class ActivityTracker:
     # 插件配置都会 reload，而重载后热度归零 ⇒ 动态阈值立刻退回最低档
     # ⇒ 刚调完参数的那一轮最容易抢话。时间戳转墙钟存（见 core/persist.py）。
 
-    def snapshot(self, clock) -> dict:
+    def snapshot(self, clock, now: float | None = None) -> dict:
+        """导出热度时间戳（墙钟）。给了 `now` 就先 prune 过期戳与空会话。"""
+        if now is not None:
+            self.prune(now)
         return {
             umo: [clock.wall(ts) for ts in stamps]
             for umo, stamps in self._stamps.items()

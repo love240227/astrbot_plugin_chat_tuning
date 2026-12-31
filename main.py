@@ -341,10 +341,14 @@ from .core.participation import (
 )
 from .core.persist import (
     BUFFER_TTL,
+    JUDGE_TTL,
+    RECENT_TEXT_MAX,
+    RECENT_TTL,
     Clock,
     atomic_write_json,
     build_snapshot,
-    read_json,
+    clip_recent_text,
+    read_json_ex,
     restore_snapshot,
 )
 from .core.presence import Presence
@@ -894,6 +898,14 @@ _MSG_TIME_LIMIT = 512
 # 每个会话最近到达的**别人**消息时间戳，用来数「这条回复中间被几条盖过」。
 _ARRIVAL_LIMIT = 200
 
+# AUD-011（CT-07）：只增不删的会话级内存账本的清理口径（秒）。
+# 入口清理最多每 60 秒一次（`_last_ephemeral_prune`），只看已过期项。
+_EPHEMERAL_PRUNE_INTERVAL = 60.0
+_LAST_POKE_TTL = 300.0
+_DRY_RUN_TTL = 60.0
+# `/调优状态` 的拦截原因只保留最近 200 个会话（`_note_block` 重插 = LRU）。
+_BLOCK_REASON_LIMIT = 200
+
 
 class ChatTuningPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
@@ -1015,6 +1027,11 @@ class ChatTuningPlugin(Star):
         # monotonic 的零点随进程启动而变，跨进程毫无意义，所以存盘一律用墙钟。
         self._clock = Clock()
         self._state_path = self._state_root() / "runtime.json"
+        # AUD-005：状态文件来自更新版本 / 迁移失败时阻断本实例写盘（保留原文件）。
+        self._state_write_blocked = False
+        self._state_write_blocked_warned = False
+        # AUD-011：入口限频清理的时间戳（单调时钟）；None = 还没清过。
+        self._last_ephemeral_prune: float | None = None
 
     def _state_root(self):
         """状态目录。放插件自己的 data 目录下，跟别的插件不混。
@@ -1136,6 +1153,94 @@ class ChatTuningPlugin(Star):
         rows = self._arrivals.get(umo) or []
         return sum(1 for t in rows if t > since)
 
+    def _prune_ephemeral_state(self, now: float) -> None:
+        """按 TTL 清理只增不删的会话级内存账本（AUD-011 / CT-07）。
+
+        在 `on_message` 入口调用，最多每 `_EPHEMERAL_PRUNE_INTERVAL`（60 秒）一次。
+        只删已过期项，窗口内条目的语义不变：
+        - `_last_other` / `_msg_time`：超过 `RECENT_TTL`（1800s）删；
+        - `_last_judge`：超过 `JUDGE_TTL`（3600s）删；
+        - `_last_poke`：超过 300s 删；`_dry_run_at`：超过 60s 删；
+        - `_arrivals`：每个会话只留窗口内时间戳，空列表删键；
+        - `_last_block_reason`：只保留最近 200 个会话（`_note_block` 重插 = LRU）；
+        - `_recent`：只留窗口内行，空桶删键。
+
+        对 `__new__` 构造的测试对象/旧实例：所有属性按 `getattr` 容错。
+        """
+        last = getattr(self, "_last_ephemeral_prune", None)
+        if (
+            isinstance(last, (int, float))
+            and not isinstance(last, bool)
+            and 0.0 <= now - float(last) < _EPHEMERAL_PRUNE_INTERVAL
+        ):
+            return
+        self._last_ephemeral_prune = now
+
+        def _expired(value: object, ttl: float) -> bool:
+            try:
+                return (now - float(value)) > ttl
+            except (TypeError, ValueError):
+                return True
+
+        for name, ttl in (
+            ("_last_other", RECENT_TTL),
+            ("_msg_time", RECENT_TTL),
+            ("_last_judge", JUDGE_TTL),
+            ("_last_poke", _LAST_POKE_TTL),
+            ("_dry_run_at", _DRY_RUN_TTL),
+        ):
+            table = getattr(self, name, None)
+            if not isinstance(table, dict):
+                continue
+            for key in [k for k, value in table.items() if _expired(value, ttl)]:
+                table.pop(key, None)
+
+        cutoff = now - RECENT_TTL
+        arrivals = getattr(self, "_arrivals", None)
+        if isinstance(arrivals, dict):
+            for key in list(arrivals):
+                rows = arrivals.get(key)
+                if not isinstance(rows, list):
+                    arrivals.pop(key, None)
+                    continue
+                kept = []
+                for stamp in rows:
+                    try:
+                        if float(stamp) >= cutoff:
+                            kept.append(stamp)
+                    except (TypeError, ValueError):
+                        continue
+                if kept:
+                    arrivals[key] = kept
+                else:
+                    arrivals.pop(key, None)
+
+        reasons = getattr(self, "_last_block_reason", None)
+        if isinstance(reasons, dict) and len(reasons) > _BLOCK_REASON_LIMIT:
+            overflow = len(reasons) - _BLOCK_REASON_LIMIT
+            for key in list(reasons)[:overflow]:
+                reasons.pop(key, None)
+
+        recent = getattr(self, "_recent", None)
+        if isinstance(recent, dict):
+            for key in list(recent):
+                bucket = recent.get(key)
+                if not isinstance(bucket, list):
+                    recent.pop(key, None)
+                    continue
+                kept_rows = []
+                for row in bucket:
+                    try:
+                        stamp = float(row[0])
+                    except (TypeError, ValueError, IndexError):
+                        continue
+                    if stamp >= cutoff:
+                        kept_rows.append(row)
+                if kept_rows:
+                    recent[key] = kept_rows
+                else:
+                    recent.pop(key, None)
+
     def _quote_decision(
         self, umo: str, message_id: str, now: float
     ) -> tuple[bool, int, float]:
@@ -1218,7 +1323,15 @@ class ChatTuningPlugin(Star):
         return titles or ["# 群聊里的说话方式"]
 
     def _note_block(self, umo: str, reason: str) -> None:
-        """记下本轮没接话的原因，供 `/调优状态` 显示（只保留最近一条）。"""
+        """记下本轮没接话的原因，供 `/调优状态` 显示（每会话只保留最近一条）。
+
+        AUD-011（CT-07）：先 pop 再写 = 该会话排到最新；`_prune_ephemeral_state`
+        只保留最近 200 个会话（超出时从最旧会话开始丢）。
+        """
+        try:
+            self._last_block_reason.pop(umo, None)
+        except Exception:  # noqa: BLE001 - 旧实例/测试对象可能没有该属性
+            self._last_block_reason = {}
         self._last_block_reason[umo] = str(reason or "").strip()
 
     # ── 桶级可观测 / 候选 / 投递回滚（第一批）──────────────────────────────
@@ -1951,7 +2064,18 @@ class ChatTuningPlugin(Star):
     # 有意**不**保留的：`_inflight`（正在跑的协程集合，进程内对象，无意义）。
 
     def _restore_state(self) -> None:
-        data = read_json(self._state_path)
+        # AUD-011（CT-07）：先清掉上次写盘中断遗留的 `.tmp-*.json`（仅状态目录）。
+        self._cleanup_stale_tmp_files()
+        # AUD-005：区分读取结果。新版文件 / 迁移失败 → 不加载、保留原文件，
+        # 并阻断本实例后续所有写盘，避免降级版代码把新版状态覆盖掉。
+        data, status = read_json_ex(self._state_path)
+        self._state_write_blocked = status in (
+            "newer",
+            "migrate_failed",
+            "unreadable",
+            "corrupt_unquarantined",
+        )
+        self._state_write_blocked_warned = False
         if not data:
             return
         now = now_monotonic()
@@ -1983,6 +2107,31 @@ class ChatTuningPlugin(Star):
                 f"最近消息 {len(self._recent)} 个会话"
             )
 
+    def _cleanup_stale_tmp_files(self) -> None:
+        """启动清理：删掉状态目录里遗留的 `.tmp-*.json`（AUD-011 / CT-07）。
+
+        `atomic_write_json` 是 `mkstemp(prefix=".tmp-", suffix=".json")` → `os.replace`；
+        进程在写盘中途被杀会留下临时文件。只认**本插件状态目录**
+        （`self._state_path.parent`）下这个名字模式的文件，别的文件一律不碰；
+        失败只 warning，不抛。
+        """
+        try:
+            directory = self._state_path.parent
+            if not directory.is_dir():
+                return
+            removed = 0
+            for leftover in directory.glob(".tmp-*.json"):
+                try:
+                    if leftover.is_file():
+                        leftover.unlink()
+                        removed += 1
+                except OSError:
+                    continue
+            if removed:
+                logger.info(f"[chat_tuning] 启动清理遗留临时状态文件 {removed} 个")
+        except Exception as exc:  # noqa: BLE001 - 清理失败不影响启动
+            logger.warning(f"[chat_tuning] 清理遗留临时状态文件失败：{exc}")
+
     def _build_snapshot(self) -> dict:
         """在事件循环里构建快照（读内存状态要快，不能丢线程里读）。"""
         now = now_monotonic()
@@ -2001,6 +2150,15 @@ class ChatTuningPlugin(Star):
 
     def _write_payload(self, payload: dict) -> None:
         """只做原子写盘（可放到线程里跑）。失败只 warning，不抛。"""
+        # AUD-005：状态文件是更新版本 / 迁移失败时，本实例不写盘（保留原文件）。
+        if getattr(self, "_state_write_blocked", False):
+            if not getattr(self, "_state_write_blocked_warned", False):
+                self._state_write_blocked_warned = True
+                logger.warning(
+                    "[chat_tuning] 状态文件来自更新版本或迁移失败，本次运行不写盘"
+                    "（保留原文件，不覆盖）"
+                )
+            return
         try:
             atomic_write_json(self._state_path, payload)
         except Exception as exc:  # noqa: BLE001 - 落盘失败不影响运行
@@ -2423,6 +2581,11 @@ class ChatTuningPlugin(Star):
         umo = event.unified_msg_origin
         text = str(event.message_str or "")
         now = now_monotonic()
+        # AUD-011（CT-07）：会话级内存账本入口限频清理（最多每 60 秒一次）。
+        try:
+            self._prune_ephemeral_state(now)
+        except Exception as exc:  # noqa: BLE001 - 清理失败不能拖垮聊天
+            logger.debug(f"[chat_tuning] 内存状态清理失败：{exc}")
         is_group = event.get_message_type() == MessageType.GROUP_MESSAGE
         sender = self._event_sender_id(event)
         eid = self._event_id(event)
@@ -2638,22 +2801,37 @@ class ChatTuningPlugin(Star):
             and self.deb.is_open(umo, sender)
             and not cancelled_for_att
         ):
-            holder = self.deb.holder(umo, sender)
-            self.deb.add(
-                umo,
-                text,
-                now,
-                self._sender_name(event),
-                sender_id=sender,
-                message_id=mid,
-                at=self._event_at_iso(event),
-            )
-            # 无主窗口（热重载恢复、尚未被唤醒消息认领）也要标：它一样会被并走。
-            try:
-                event.set_extra(_MERGED_INTO, holder or "pending")
-            except Exception:  # noqa: BLE001
-                pass
-            return
+            # AUD-001（CT-02）：同人桶开着时，附件/卡片与直接点名都不能被吞。
+            # · 附件/卡片合并不了：只把旧桶立刻放行（`force_flush`），**不**把本条
+            #   add 进旧桶、不标 `_MERGED_INTO`、不 return —— 继续走下面的非唤醒
+            #   判断：`_maybe_active` 对「点名+媒体」放行（不吞附件），其余附件/卡片
+            #   按既有粗筛止步（有自己的处理链路，不抢）。
+            # · 纯文本：直接点名时并入旧桶并置 `boosted`（让旧桶尽快结算）；
+            #   其余字段/标记/return 与原逻辑一致。
+            if self._has_media(event) or self._has_card(event):
+                self.deb.force_flush(umo, sender, now)
+            else:
+                try:
+                    direct_now = bool(self._direct_address_signal(text)[0])
+                except Exception:  # noqa: BLE001 - 点名判定失败按非点名处理
+                    direct_now = False
+                holder = self.deb.holder(umo, sender)
+                self.deb.add(
+                    umo,
+                    text,
+                    now,
+                    self._sender_name(event),
+                    sender_id=sender,
+                    message_id=mid,
+                    at=self._event_at_iso(event),
+                    boosted=direct_now,
+                )
+                # 无主窗口（热重载恢复、尚未被唤醒消息认领）也要标：它一样会被并走。
+                try:
+                    event.set_extra(_MERGED_INTO, holder or "pending")
+                except Exception:  # noqa: BLE001
+                    pass
+                return
 
         if self.active_on and is_group:
             # 必须自己兜住异常：`star_request.py:117-120` 里 handler 抛异常会
@@ -3070,11 +3248,18 @@ class ChatTuningPlugin(Star):
         `hm`（HH:MM）在**这里**统一补：判断模型要能分清「刚发的」和
         「半小时前的」——qqbridge 实测她会把凉了的梗当新话题接。
         存进 flags 而不是加第 5 项，旧快照（无 hm）自然兼容。
+
+        AUD-011（CT-07）：先丢超过 `RECENT_TTL`（1800s）的旧条目，单条原文按
+        `RECENT_TEXT_MAX`（500 字，超出加 `…`，总长不超过 500）截断，条数上限不变。
+        快照（`core/persist.build_snapshot`）用同一份口径再裁一次。
         """
         bucket = self._recent.setdefault(umo, [])
+        cutoff = now - RECENT_TTL
+        if bucket:
+            bucket[:] = [row for row in bucket if float(row[0]) >= cutoff]
         row_flags = dict(flags or {})
         row_flags.setdefault("hm", time.strftime("%H:%M", time.localtime()))
-        bucket.append((now, nickname, text, row_flags))
+        bucket.append((now, nickname, clip_recent_text(text), row_flags))
         limit = max(20, int(self._num("active_reply", "judge_context_count", 10)) * 3)
         if len(bucket) > limit:
             del bucket[: len(bucket) - limit]
