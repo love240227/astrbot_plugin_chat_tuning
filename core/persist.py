@@ -58,16 +58,19 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
 import tempfile
 import time
 from pathlib import Path
+from typing import Callable
 
 logger = logging.getLogger(__name__)
 
-# 状态文件版本。结构变了就 +1，老文件直接丢弃（宁可丢状态也不要读错）。
+# 状态文件版本。结构变了就 +1；合法旧版本走 `MIGRATIONS` 纯函数迁移链
+# （见 `migrate_state`），不再直接丢弃。当前为 1，没有真实历史迁移。
 STATE_VERSION = 1
 
 # 防抖缓冲最多跨多久还有意义。超过就丢（并打 WARNING）。
@@ -75,6 +78,12 @@ BUFFER_TTL = 300.0
 
 # `_recent` 的保留窗口。判断模型的上下文只关心「刚才聊了什么」。
 RECENT_TTL = 1800.0
+
+# 单条最近消息原文最多保留多少字（超出的截断并以 `…` 结尾，总长不超过它）。
+RECENT_TEXT_MAX = 500
+
+# `_last_judge`（判断节流时间戳）的保留窗口。
+JUDGE_TTL = 3600.0
 
 # 活跃时间戳最多保留多久（`ActivityTracker` 最长半衰期的 2 倍，见其 `_prune`）。
 ACTIVITY_TTL = 3600.0
@@ -154,6 +163,126 @@ def _quarantine(path: Path, reason: str) -> None:
         )
 
 
+def clip_recent_text(text: object, limit: int = RECENT_TEXT_MAX) -> str:
+    """把一条最近消息原文截到 `limit` 字（超出加 `…`，总长不超过 `limit`）。
+
+    写入 `_recent` 与生成快照共用这一份口径（AUD-011 / CT-07）：
+    原文只在「刚才聊了什么」这个用途上有意义，长文既占内存也占判断模型上下文。
+    """
+    body = str(text if text is not None else "")
+    limit = max(1, int(limit))
+    if len(body) <= limit:
+        return body
+    return body[: limit - 1] + "…"
+
+
+class StateMigrationError(Exception):
+    """旧版本状态迁移失败（调用方保留原文件、不加载也不写盘）。"""
+
+
+# 纯函数迁移链扩展点：`MIGRATIONS[v]` 吃 v 版本状态 dict，返回 v+1 版本 dict。
+# 当前 `STATE_VERSION=1`，没有真实历史迁移；结构升级时在这里登记 `MIGRATIONS[1]`。
+MIGRATIONS: dict[int, Callable[[dict], dict]] = {}
+
+
+def migrate_state(data: dict, from_version: int) -> dict:
+    """把 `from_version` 的合法旧状态纯函数迁移到 `STATE_VERSION`。
+
+    约定：每一步 `MIGRATIONS[v]` 是纯函数（不读写文件、不原地改入参），
+    吃 v 版本、返回 v+1 版本。缺失/抛错/返回非 dict → `StateMigrationError`，
+    由 `read_json_ex` 变成「保留原文件 + 阻断写盘」，绝不覆盖旧文件。
+    """
+    if not isinstance(data, dict):
+        raise StateMigrationError("待迁移状态不是 dict")
+    out = copy.deepcopy(data)
+    version = int(from_version)
+    while version < STATE_VERSION:
+        step = MIGRATIONS.get(version)
+        if step is None:
+            raise StateMigrationError(f"缺少 v{version} → v{version + 1} 的迁移")
+        try:
+            migrated = step(out)
+        except Exception as exc:  # noqa: BLE001 - 迁移失败统一转成可处理的状态
+            raise StateMigrationError(
+                f"v{version} → v{version + 1} 迁移失败：{exc}"
+            ) from exc
+        if not isinstance(migrated, dict):
+            raise StateMigrationError(
+                f"v{version} → v{version + 1} 迁移没有返回 dict"
+            )
+        out = migrated
+        version += 1
+    out = dict(out)
+    out["version"] = STATE_VERSION
+    return out
+
+
+def read_json_ex(path: Path) -> tuple[dict, str]:
+    """读状态文件，返回 `(data, status)`；任何错误都不抛。
+
+    status 取值：
+    - `"ok"`：版本等于 `STATE_VERSION`，`data` 为文件内容。
+    - `"missing"`：文件不存在，`data == {}`。
+    - `"unreadable"`：读取失败（OSError / 非 UTF-8），`data == {}`，不改名。
+    - `"newer"`：`version > STATE_VERSION`。**不加载、不隔离、不改名**，
+      保留原文件（降级版不能覆盖新版状态）；本实例必须阻断后续写盘。
+    - `"corrupt"`：JSON 解析失败 / 顶层非 dict / version 缺失、非整数或非正。
+      先改名 `*.bad-<ts>` 隔离再返回 `{}`。
+    - `"migrated"`：合法的旧版本（正整数 < STATE_VERSION）经 `migrate_state`
+      迁移成功，`data` 是迁到当前版本后的结果（可正常使用并写回）。
+    - `"migrate_failed"`：旧版本迁移失败。不加载、不改名、保留原文件；
+      本实例必须阻断后续写盘，不能覆写旧文件。
+
+    任何情况下都不抛异常：状态文件是「尽力而为」的东西。
+    """
+    path = Path(path)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, "missing"
+    except (OSError, UnicodeDecodeError) as exc:
+        logger.warning("[chat_tuning] 状态文件读取失败（%s），按默认状态继续", exc)
+        return {}, "unreadable"
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        _quarantine(path, f"JSON 解析失败：{exc}")
+        return {}, "corrupt"
+    if not isinstance(data, dict):
+        _quarantine(path, "顶层不是 JSON 对象")
+        return {}, "corrupt"
+    version = data.get("version")
+    # bool 是 int 的子类，`True` 不能当成版本 1。
+    if isinstance(version, bool) or not isinstance(version, int):
+        _quarantine(path, f"version 不是整数：{version!r}")
+        return {}, "corrupt"
+    if version <= 0:
+        _quarantine(path, f"version 非正：{version!r}")
+        return {}, "corrupt"
+    if version > STATE_VERSION:
+        logger.warning(
+            "[chat_tuning] 状态文件版本较新（文件 %s / 当前 %s），不加载并保留原文件，"
+            "本次运行不写盘（避免覆盖新版状态）",
+            version,
+            STATE_VERSION,
+        )
+        return {}, "newer"
+    if version < STATE_VERSION:
+        try:
+            migrated = migrate_state(data, version)
+        except StateMigrationError as exc:
+            logger.warning(
+                "[chat_tuning] 状态文件迁移失败（v%s → v%s：%s），保留原文件、"
+                "不加载，本次运行不写盘",
+                version,
+                STATE_VERSION,
+                exc,
+            )
+            return {}, "migrate_failed"
+        return migrated, "migrated"
+    return data, "ok"
+
+
 def read_json(path: Path) -> dict:
     """读 JSON，任何错误都返回空 dict（**绝不抛**）。
 
@@ -162,38 +291,10 @@ def read_json(path: Path) -> dict:
     不会让任何已有逻辑变成「读到一半」的中间态。
 
     v0.3.5（T-CT-07）：坏文件先改名备份再回退默认，并打一条 warning。
-    以前 `int(data.get("version"))` 在 try 外，version 写成 `"abc"` 会让
-    插件加载直接失败。
+    兼容入口：等价于 `read_json_ex(path)[0]`；需要知道「新版/迁移失败」以阻断
+    写盘的调用方用 `read_json_ex`。
     """
-    path = Path(path)
-    try:
-        raw = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return {}
-    except (OSError, UnicodeDecodeError) as exc:
-        logger.warning("[chat_tuning] 状态文件读取失败（%s），按默认状态继续", exc)
-        return {}
-    try:
-        data = json.loads(raw)
-    except (ValueError, TypeError) as exc:
-        _quarantine(path, f"JSON 解析失败：{exc}")
-        return {}
-    if not isinstance(data, dict):
-        _quarantine(path, "顶层不是 JSON 对象")
-        return {}
-    try:
-        version = int(data.get("version") or 0)
-    except (TypeError, ValueError) as exc:
-        _quarantine(path, f"version 不是整数：{exc}")
-        return {}
-    if version != STATE_VERSION:
-        logger.warning(
-            "[chat_tuning] 状态文件版本不匹配（文件 %s / 期望 %s），按默认状态继续",
-            version,
-            STATE_VERSION,
-        )
-        return {}
-    return data
+    return read_json_ex(path)[0]
 
 
 def build_snapshot(
@@ -221,38 +322,73 @@ def build_snapshot(
     `energy` 参数只为兼容旧调用方保留（可选并忽略）：精力已于 2026-12-18 移除，
     快照不再写 `"energy"` 键，也不会调用 `energy.snapshot`。
     """
+    # AUD-011（CT-07）：快照与内存同一保留口径 —— 超 `RECENT_TTL` 的最近消息不写，
+    # 单条原文截到 `RECENT_TEXT_MAX`；空会话不写。`_last_other` 同样只留
+    # `RECENT_TTL` 内，`_last_judge` 只留 `JUDGE_TTL` 内。
+    recent_out: dict[str, list[list]] = {}
+    for umo, bucket in (recent or {}).items():
+        if not bucket:
+            continue
+        rows: list[list] = []
+        for row in bucket:
+            if not row or len(row) < 3:
+                continue
+            try:
+                ts = float(row[0])
+            except (TypeError, ValueError):
+                continue
+            if now - ts > RECENT_TTL:
+                continue
+            # `_recent` 每条是 (ts, 昵称, 文本, 指向标记)；标记是后加的，
+            # 旧调用方/旧状态文件可能只有前三项，这里按长度兼容。
+            flags = (
+                dict(row[3]) if len(row) > 3 and isinstance(row[3], dict) else {}
+            )
+            rows.append(
+                [clock.wall(ts), row[1], clip_recent_text(row[2]), flags]
+            )
+        if rows:
+            recent_out[str(umo)] = rows
+
+    last_judge_out: dict[str, float] = {}
+    for umo, ts in (last_judge or {}).items():
+        if not ts:
+            continue
+        try:
+            ts_val = float(ts)
+        except (TypeError, ValueError):
+            continue
+        if now - ts_val > JUDGE_TTL:
+            continue
+        last_judge_out[str(umo)] = clock.wall(ts_val)
+
+    last_other_out: dict[str, float] = {}
+    for umo, ts in (last_other or {}).items():
+        if not ts:
+            continue
+        try:
+            ts_val = float(ts)
+        except (TypeError, ValueError):
+            continue
+        if now - ts_val > RECENT_TTL:
+            continue
+        last_other_out[str(umo)] = clock.wall(ts_val)
+
     payload = {
         "version": STATE_VERSION,
         "saved_wall": clock.wall(now),
         "buffers": deb.snapshot(clock),
-        "activity": activity.snapshot(clock),
+        # 给 `now` 让 ActivityTracker 顺手 prune 过期戳/空会话。
+        "activity": activity.snapshot(clock, now=now),
         "gate": gate.snapshot(clock),
-        # `_recent` 与 `_last_judge` 结构简单，直接在这里转。
-        # `_recent` 每条是 (ts, 昵称, 文本, 指向标记)；标记是后加的，
-        # 旧调用方/旧状态文件可能只有前三项，这里按长度兼容。
-        "recent": {
-            umo: [
-                [
-                    clock.wall(row[0]),
-                    row[1],
-                    row[2],
-                    dict(row[3]) if len(row) > 3 and isinstance(row[3], dict) else {},
-                ]
-                for row in bucket
-            ]
-            for umo, bucket in recent.items()
-            if bucket
-        },
-        "last_judge": {
-            umo: clock.wall(ts) for umo, ts in last_judge.items() if ts
-        },
+        # `_recent` 与 `_last_judge` 结构简单，直接在这里转（见上方裁剪口径）。
+        "recent": recent_out,
+        "last_judge": last_judge_out,
     }
     if presence is not None:
         payload["presence"] = presence.snapshot(clock)
-    if last_other:
-        payload["last_other"] = {
-            umo: clock.wall(ts) for umo, ts in last_other.items() if ts
-        }
+    if last_other_out:
+        payload["last_other"] = last_other_out
     if thread is not None:
         payload["thread"] = thread.snapshot(clock)
     return payload

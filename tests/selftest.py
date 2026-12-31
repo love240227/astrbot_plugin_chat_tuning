@@ -6418,6 +6418,507 @@ def main() -> int:
 
     asyncio.run(_test_2a_contract_flow())
 
+    print("== 40. AUD-001 / AUD-011：开桶时的附件与点名 + 状态 TTL 清理 ==")
+
+    # ── 40a. AUD-001：同人桶开着时，附件/卡片立刻放行旧桶且不并入；纯文本点名 boost ──
+    async def _aud001_scene(umo: str, kind: str):
+        p = _make_plug(_FakeProvider(high))
+        p.deb = Debouncer(window=5.0, max_wait=8.0, dynamic=False)
+        p._recent = {}
+        p._msg_time = {}
+        p._arrivals = {}
+        holder = _EvX(
+            umo=umo, sender="u1", name="甲", mid=f"a1-{kind}-h",
+            text="旧句", wake=True,
+        )
+        active_calls: list = []
+        orig_maybe_active = p._maybe_active
+
+        async def _spy_active(event, *a, **k):
+            active_calls.append(event.get_sender_id())
+            return await orig_maybe_active(event, *a, **k)
+
+        p._maybe_active = _spy_active
+        t0 = m.now_monotonic()
+        task = asyncio.create_task(_drain(p.on_message(holder)))
+        for _ in range(200):
+            if p.deb.is_open(umo, "u1"):
+                break
+            await asyncio.sleep(0.005)
+        opened = p.deb.is_open(umo, "u1")
+        if kind == "direct_text":
+            comps: list = []
+            text = "小助手在吗"
+        elif kind == "direct_media":
+            comps = [m.Plain("小助手帮我看看"), m.Image(file="x.jpg")]
+            text = "小助手帮我看看"
+        elif kind == "direct_card":
+            comps = [
+                m.Plain("小助手在吗"),
+                m.Json(data={"meta": {"news": {
+                    "title": "卡片标题", "desc": "摘要", "jumpUrl": "https://b23.tv/x",
+                }}}),
+            ]
+            text = "小助手在吗"
+        elif kind == "plain_card":
+            comps = [
+                m.Plain("看看这个卡片"),
+                m.Json(data={"meta": {"news": {
+                    "title": "卡片标题", "desc": "摘要", "jumpUrl": "https://b23.tv/x",
+                }}}),
+            ]
+            text = "看看这个卡片"
+        else:  # plain_media
+            comps = [m.Plain("看看这个图"), m.Image(file="x.jpg")]
+            text = "看看这个图"
+        ev = _EvX(
+            umo=umo, sender="u1", name="甲", mid=f"a1-{kind}-m",
+            text=text, wake=False, components=comps,
+        )
+        await _drain(p.on_message(ev))
+        released_quick = False
+        try:
+            await asyncio.wait_for(task, timeout=1.5)
+            released_quick = True
+        except asyncio.TimeoutError:
+            task.cancel()
+            try:
+                await task
+            except BaseException:  # noqa: BLE001
+                pass
+        elapsed = m.now_monotonic() - t0
+        return {
+            "opened": opened,
+            "released_quick": released_quick,
+            "elapsed": elapsed,
+            "active_calls": list(active_calls),
+            "merged": ev.get_extra(m._MERGED_INTO, None),
+            "call_llm": ev.call_llm,
+            "wake_flag": ev.is_at_or_wake_command,
+            "addr_hits": getattr(p, "_address_hits", 0),
+            "holder_text": holder.message_str,
+            "holder_count": holder.get_extra(m._MERGED_COUNT),
+            "holder_eid": holder.get_extra(m._CT_EID, None),
+            "ev_text": ev.message_str,
+            "attached_images": sum(
+                1 for c in ev.message_obj.message if isinstance(c, m.Image)
+            ),
+            "stats": dict(p._bucket_stats),
+            "block": p._last_block_reason.get(umo, ""),
+            "bucket_after": p.deb.open_buckets(),
+        }
+
+    a1_direct_media = asyncio.run(
+        _aud001_scene("snowluma:GroupMessage:400011", "direct_media")
+    )
+    ok("AUD-001 点名+图片：holder 先开桶", a1_direct_media["opened"])
+    ok(
+        "AUD-001 点名+图片：旧桶立刻放行（不等 5s 窗口）",
+        a1_direct_media["released_quick"] and a1_direct_media["elapsed"] < 1.5,
+    )
+    eq(
+        "AUD-001 点名+图片：旧桶只含旧句（新句未并入）",
+        (a1_direct_media["holder_text"], a1_direct_media["holder_count"]),
+        ("旧句", None),
+    )
+    eq(
+        "AUD-001 点名+图片：新事件不标 _MERGED_INTO、不压 LLM",
+        (a1_direct_media["merged"], a1_direct_media["call_llm"]),
+        (None, False),
+    )
+    ok(
+        "AUD-001 点名+图片：进入 _maybe_active 并被点名路径放行",
+        a1_direct_media["active_calls"] == ["u1"]
+        and a1_direct_media["wake_flag"] is True
+        and a1_direct_media["addr_hits"] == 1,
+    )
+    eq(
+        "AUD-001 点名+图片：附件保留、文本未改写、桶结算一次放行",
+        (
+            a1_direct_media["attached_images"],
+            a1_direct_media["ev_text"],
+            a1_direct_media["bucket_after"],
+            a1_direct_media["stats"].get("放行", 0),
+        ),
+        (1, "小助手帮我看看", 0, 1),
+    )
+
+    a1_direct_card = asyncio.run(
+        _aud001_scene("snowluma:GroupMessage:400012", "direct_card")
+    )
+    ok(
+        "AUD-001 点名+纯卡片：旧桶立刻放行且只含旧句",
+        a1_direct_card["opened"]
+        and a1_direct_card["released_quick"]
+        and a1_direct_card["elapsed"] < 1.5
+        and a1_direct_card["holder_text"] == "旧句"
+        and a1_direct_card["holder_count"] is None,
+    )
+    ok(
+        "AUD-001 点名+纯卡片：继续走非唤醒判断但按既有逻辑止步",
+        a1_direct_card["active_calls"] == ["u1"]
+        and a1_direct_card["wake_flag"] is False
+        and "带卡片或附件" in a1_direct_card["block"],
+    )
+    eq(
+        "AUD-001 点名+纯卡片：不并入旧桶、不标 _MERGED_INTO、不压 LLM",
+        (
+            a1_direct_card["merged"],
+            a1_direct_card["call_llm"],
+            a1_direct_card["addr_hits"],
+            a1_direct_card["bucket_after"],
+        ),
+        (None, False, 0, 0),
+    )
+
+    a1_plain_card = asyncio.run(
+        _aud001_scene("snowluma:GroupMessage:400013", "plain_card")
+    )
+    ok(
+        "AUD-001 无点名卡片：旧桶立刻放行、只含旧句、事件不并入",
+        a1_plain_card["opened"]
+        and a1_plain_card["released_quick"]
+        and a1_plain_card["holder_text"] == "旧句"
+        and a1_plain_card["holder_count"] is None
+        and a1_plain_card["merged"] is None,
+    )
+    ok(
+        "AUD-001 无点名卡片：按既有逻辑止步且不压 LLM",
+        a1_plain_card["active_calls"] == ["u1"]
+        and a1_plain_card["wake_flag"] is False
+        and "带卡片或附件" in a1_plain_card["block"]
+        and a1_plain_card["call_llm"] is False,
+    )
+
+    a1_plain_media = asyncio.run(
+        _aud001_scene("snowluma:GroupMessage:400014", "plain_media")
+    )
+    ok(
+        "AUD-001 非点名附件：旧桶立刻放行、不并入、按既有逻辑止步",
+        a1_plain_media["opened"]
+        and a1_plain_media["released_quick"]
+        and a1_plain_media["elapsed"] < 1.5
+        and a1_plain_media["holder_text"] == "旧句"
+        and a1_plain_media["holder_count"] is None
+        and a1_plain_media["merged"] is None
+        and a1_plain_media["active_calls"] == ["u1"]
+        and a1_plain_media["wake_flag"] is False
+        and "带卡片或附件" in a1_plain_media["block"]
+        and a1_plain_media["call_llm"] is False,
+    )
+
+    a1_direct_text = asyncio.run(
+        _aud001_scene("snowluma:GroupMessage:400015", "direct_text")
+    )
+    ok(
+        "AUD-001 纯文本点名：旧桶立即到点（boosted，不等 5s 窗口）",
+        a1_direct_text["opened"]
+        and a1_direct_text["released_quick"]
+        and a1_direct_text["elapsed"] < 1.5,
+    )
+    eq(
+        "AUD-001 纯文本点名：并入旧桶（2 条）并标 _MERGED_INTO",
+        (
+            a1_direct_text["holder_count"],
+            a1_direct_text["holder_text"],
+            a1_direct_text["merged"],
+        ),
+        (2, "甲：旧句\n甲：小助手在吗", a1_direct_text["holder_eid"]),
+    )
+    ok(
+        "AUD-001 纯文本点名：不进入 _maybe_active、不置唤醒位（行为同原碎片并入）",
+        a1_direct_text["active_calls"] == []
+        and a1_direct_text["call_llm"] is False
+        and a1_direct_text["wake_flag"] is False
+        and a1_direct_text["addr_hits"] == 0,
+    )
+    eq(
+        "AUD-001 纯文本点名：桶结算一次放行、无残留桶",
+        (a1_direct_text["stats"].get("放行", 0), a1_direct_text["bucket_after"]),
+        (1, 0),
+    )
+
+    # ── 40b. AUD-011：_push_recent 过期裁剪 / 500 字截断 / 条数上限 ─────────
+    p_r = _new_plug({"enabled": True, "active_reply": {"judge_context_count": 2}})
+    p_r._recent = {}
+    p_r._push_recent("g-r", "甲", "旧句", 1000.0)
+    p_r._push_recent("g-r", "乙", "边界句", 1000.0 + m.RECENT_TTL)
+    eq(
+        "AUD-011：_push_recent 保留窗口内（含恰好 1800s）行",
+        [r[2] for r in p_r._recent["g-r"]],
+        ["旧句", "边界句"],
+    )
+    p_r._push_recent("g-r", "丙", "过期后新句", 1000.0 + m.RECENT_TTL + 0.1)
+    eq(
+        "AUD-011：_push_recent 丢超过 RECENT_TTL 的旧条目",
+        [r[2] for r in p_r._recent["g-r"]],
+        ["边界句", "过期后新句"],
+    )
+    p_r._push_recent("g-r", "甲", "长" * 600, 1000.0 + m.RECENT_TTL + 1.0)
+    _long_row = p_r._recent["g-r"][-1]
+    eq(
+        "AUD-011：_push_recent 单条原文截到 500 字（超出加省略号）",
+        (len(_long_row[2]), _long_row[2][-1], _long_row[2][:3]),
+        (500, "…", "长长长"),
+    )
+    ok(
+        "AUD-011：_push_recent 截断保留前 499 字原文",
+        _long_row[2].startswith("长" * 499),
+    )
+    p_r2 = _new_plug({"enabled": True, "active_reply": {"judge_context_count": 2}})
+    p_r2._recent = {}
+    for _idx in range(35):
+        p_r2._push_recent("g-limit", "甲", f"第{_idx}条", 5000.0)
+    eq(
+        "AUD-011：_push_recent 条数上限不变 max(20, judge_context_count*3)",
+        len(p_r2._recent["g-limit"]),
+        20,
+    )
+    eq(
+        "AUD-011：_push_recent 超限只留最新 20 条",
+        (p_r2._recent["g-limit"][0][2], p_r2._recent["g-limit"][-1][2]),
+        ("第15条", "第34条"),
+    )
+
+    # ── 40c. AUD-011：build_snapshot 过滤过期 recent / last_other / last_judge，
+    #         并触发 ActivityTracker prune；单条原文同样截断 ────────────────
+    from astrbot_plugin_chat_tuning.core.persist import (
+        STATE_VERSION as _SV,
+        build_snapshot as _buildP,
+    )
+
+    _snap_now = 10000.0
+    _act_s = ActivityTracker(scales=((30.0, 1.0), (300.0, 0.3)))
+    _act_s.touch("g-old", _snap_now - 1000.0)  # 超过 300*2=600 → 过期
+    _act_s.touch("g-keep", _snap_now - 100.0)
+    _snap_f = _buildP(
+        _Clock(),
+        now=_snap_now,
+        deb=Debouncer(),
+        activity=_act_s,
+        gate=ReplyGate(min_interval=0, cooldown=0),
+        recent={
+            "g-old": [(_snap_now - 1800.1, "甲", "过期", {})],
+            "g-mix": [
+                (_snap_now - 1801.0, "甲", "过期句", {}),
+                (_snap_now - 1800.0, "乙", "边界句", {"at": True}),
+                (_snap_now - 10.0, "丙", "长" * 600, {}),
+            ],
+            "g-empty": [],
+        },
+        last_judge={
+            "j-old": _snap_now - 3601.0,
+            "j-keep": _snap_now - 3600.0,
+            "j-zero": 0.0,
+        },
+        last_other={
+            "o-old": _snap_now - 1801.0,
+            "o-keep": _snap_now - 1800.0,
+        },
+    )
+    ok(
+        "AUD-011：快照 recent 不写空/全过期会话",
+        "g-old" not in _snap_f["recent"] and "g-empty" not in _snap_f["recent"],
+    )
+    eq(
+        "AUD-011：快照 recent 过滤过期行并截断超长原文",
+        [r[2] for r in _snap_f["recent"]["g-mix"]],
+        ["边界句", "长" * 499 + "…"],
+    )
+    eq(
+        "AUD-011：快照 recent 仍保留指向标记",
+        _snap_f["recent"]["g-mix"][0][3].get("at"),
+        True,
+    )
+    eq(
+        "AUD-011：快照 last_judge 过滤超过 3600s 的",
+        sorted(_snap_f["last_judge"].keys()),
+        ["j-keep"],
+    )
+    eq(
+        "AUD-011：快照 last_other 过滤超过 1800s 的",
+        sorted(_snap_f.get("last_other", {}).keys()),
+        ["o-keep"],
+    )
+    eq(
+        "AUD-011：快照导出时 activity 已 prune 过期会话",
+        sorted(_snap_f["activity"].keys()),
+        ["g-keep"],
+    )
+    ok(
+        "AUD-011：activity prune 同时删掉内存里的过期会话键",
+        "g-old" not in _act_s._stamps,
+    )
+
+    # ── 40d. AUD-011：ActivityTracker.touch/prune/snapshot(now) ────────────
+    tr_a = ActivityTracker(scales=((30.0, 1.0), (300.0, 0.3)))
+    tr_a.touch("g", 1000.0)
+    tr_a.touch("g", 1000.0 + 601.0)  # 旧的 1000.0 超过 300*2=600 → 过期
+    eq(
+        "AUD-011：ActivityTracker.touch 顺手裁掉本会话过期戳",
+        len(tr_a._stamps.get("g", [])),
+        1,
+    )
+    tr_a.touch("g2", 1000.0)
+    tr_a.touch("g3", 1600.0)
+    tr_a.prune(1601.0)
+    ok(
+        "AUD-011：ActivityTracker.prune 删过期戳并删空会话键",
+        tr_a._stamps.get("g2") is None
+        and len(tr_a._stamps.get("g", [])) == 1
+        and len(tr_a._stamps.get("g3", [])) == 1,
+    )
+    _snap_old_sig = tr_a.snapshot(_Clock())
+    ok(
+        "AUD-011：ActivityTracker.snapshot(clock) 旧签名兼容",
+        "g" in _snap_old_sig and "g3" in _snap_old_sig,
+    )
+    tr_b = ActivityTracker(scales=((30.0, 1.0), (300.0, 0.3)))
+    tr_b.touch("g-old", 100.0)
+    tr_b.touch("g-keep", 990.0)
+    _snap_b = tr_b.snapshot(_Clock(), now=1000.0)
+    ok(
+        "AUD-011：ActivityTracker.snapshot(clock, now) 先 prune 再导出",
+        "g-old" not in _snap_b
+        and "g-keep" in _snap_b
+        and "g-old" not in tr_b._stamps,
+    )
+
+    # ── 40e. AUD-011：插件 _prune_ephemeral_state 各字典清理 + LRU + 限频 ────
+    p_ep = _new_plug({"enabled": True})
+    _now_ep = 50000.0
+    p_ep._last_other = {"old": _now_ep - 1800.1, "keep": _now_ep - 1800.0}
+    p_ep._msg_time = {"old": _now_ep - 1801.0, "keep": _now_ep - 10.0}
+    p_ep._last_judge = {"old": _now_ep - 3601.0, "keep": _now_ep - 3600.0}
+    p_ep._last_poke = {"old": _now_ep - 301.0, "keep": _now_ep - 300.0}
+    p_ep._dry_run_at = {"old": _now_ep - 61.0, "keep": _now_ep - 60.0}
+    p_ep._arrivals = {
+        "mix": [_now_ep - 1801.0, _now_ep - 1800.0, _now_ep - 5.0],
+        "empty": [_now_ep - 5000.0],
+    }
+    p_ep._recent = {
+        "old": [(_now_ep - 1801.0, "甲", "过期", {})],
+        "mix": [
+            (_now_ep - 1801.0, "甲", "过期", {}),
+            (_now_ep - 10.0, "乙", "保留", {}),
+        ],
+        "empty": [],
+    }
+    for _idx in range(205):
+        p_ep._last_block_reason[f"u{_idx}"] = f"原因{_idx}"
+    p_ep._prune_ephemeral_state(_now_ep)
+    eq("AUD-011：清理 _last_other 超 1800s", sorted(p_ep._last_other), ["keep"])
+    eq("AUD-011：清理 _msg_time 超 1800s", sorted(p_ep._msg_time), ["keep"])
+    eq("AUD-011：清理 _last_judge 超 3600s", sorted(p_ep._last_judge), ["keep"])
+    eq("AUD-011：清理 _last_poke 超 300s", sorted(p_ep._last_poke), ["keep"])
+    eq("AUD-011：清理 _dry_run_at 超 60s", sorted(p_ep._dry_run_at), ["keep"])
+    eq(
+        "AUD-011：清理 _arrivals 只留 1800s 窗口内、空列表删键",
+        (p_ep._arrivals.get("mix"), "empty" in p_ep._arrivals),
+        ([_now_ep - 1800.0, _now_ep - 5.0], False),
+    )
+    eq(
+        "AUD-011：清理 _recent 过期行、空桶删键",
+        (
+            p_ep._recent.get("old"),
+            p_ep._recent.get("empty"),
+            [r[2] for r in p_ep._recent.get("mix", [])],
+        ),
+        (None, None, ["保留"]),
+    )
+    eq(
+        "AUD-011：_last_block_reason 只保留最近 200 个会话",
+        (
+            len(p_ep._last_block_reason),
+            "u0" in p_ep._last_block_reason,
+            "u4" in p_ep._last_block_reason,
+            "u5" in p_ep._last_block_reason,
+        ),
+        (200, False, False, True),
+    )
+
+    p_ep._last_other = {"stale": _now_ep - 5000.0}
+    p_ep._prune_ephemeral_state(_now_ep + 30.0)
+    ok(
+        "AUD-011：入口清理限频 60s 内不重复执行",
+        "stale" in p_ep._last_other,
+    )
+    p_ep._prune_ephemeral_state(_now_ep + 60.0)
+    ok(
+        "AUD-011：超过 60s 后再次清理",
+        "stale" not in p_ep._last_other,
+    )
+
+    p_lru = _new_plug({"enabled": True})
+    p_lru._last_block_reason = {}
+    for _idx in range(201):
+        p_lru._note_block(f"u{_idx}", f"原因{_idx}")
+    p_lru._note_block("u0", "最旧会话更新了原因")
+    p_lru._prune_ephemeral_state(_now_ep)
+    ok(
+        "AUD-011：_last_block_reason LRU 上限 200（最近更新的最旧会话保留）",
+        len(p_lru._last_block_reason) == 200
+        and "u0" in p_lru._last_block_reason
+        and "u1" not in p_lru._last_block_reason
+        and p_lru._last_block_reason.get("u0") == "最旧会话更新了原因",
+    )
+
+    plug_bare = m.ChatTuningPlugin.__new__(m.ChatTuningPlugin)
+    plug_bare._last_other = {"old": 0.0, "keep": 1000.0}
+    try:
+        plug_bare._prune_ephemeral_state(2000.0)
+        _bare_ok = True
+    except Exception:  # noqa: BLE001
+        _bare_ok = False
+    ok(
+        "AUD-011：__new__ 构造（缺多数属性）清理不抛异常",
+        _bare_ok
+        and "old" not in plug_bare._last_other
+        and "keep" in plug_bare._last_other,
+    )
+
+    p_on = _deb_plug(window=0.05, max_wait=0.2, dynamic=False)
+    p_on._last_other = {"stale": m.now_monotonic() - 5000.0}
+    _ev_on = _EvX(
+        umo="snowluma:GroupMessage:400016", sender="u1", name="甲",
+        mid="on-prune", text="在吗", wake=True,
+    )
+    asyncio.run(_drain(p_on.on_message(_ev_on)))
+    ok(
+        "AUD-011：on_message 入口触发限频清理",
+        "stale" not in p_on._last_other
+        and isinstance(getattr(p_on, "_last_ephemeral_prune", None), float),
+    )
+
+    # ── 40f. AUD-011：启动清理状态目录遗留 .tmp-*.json ──────────────────────
+    _tmp_clean = _mk_tmpdir("ct_tmpclean")
+    try:
+        _rt_clean = _tmp_clean / "runtime.json"
+        _rt_clean.write_text(
+            _json.dumps({"version": _SV, "recent": {}}), encoding="utf-8"
+        )
+        (_tmp_clean / ".tmp-abc.json").write_text("{}", encoding="utf-8")
+        (_tmp_clean / ".tmp-def.json").write_text("{}", encoding="utf-8")
+        (_tmp_clean / ".tmp-note.txt").write_text("x", encoding="utf-8")
+        (_tmp_clean / "other.tmp-keep.json").write_text("x", encoding="utf-8")
+        _p_clean = _new_plug({"enabled": True})
+        _p_clean._state_path = _rt_clean
+        _p_clean._restore_state()
+        ok(
+            "AUD-011：启动清理状态目录遗留 .tmp-*.json",
+            not list(_tmp_clean.glob(".tmp-*.json")),
+        )
+        ok(
+            "AUD-011：启动清理不误删其他文件",
+            (_tmp_clean / ".tmp-note.txt").exists()
+            and (_tmp_clean / "other.tmp-keep.json").exists()
+            and _rt_clean.exists(),
+        )
+    finally:
+        import shutil as _shutil_clean
+
+        _shutil_clean.rmtree(_tmp_clean, ignore_errors=True)
+
     print()
     print(f"通过 {PASS} 项，失败 {FAIL} 项")
 
@@ -7215,6 +7716,184 @@ def _test_persist() -> None:
         restored_ok = False
     ok("坏状态文件不阻塞插件加载（T-CT-07）", restored_ok)
     eq("坏状态回退默认", plug_bad._recent, {})
+
+    # ── AUD-005：状态文件版本治理（ok/newer/corrupt/migrate）──────────────────
+    import astrbot_plugin_chat_tuning.core.persist as _persist_mod
+    import json as _json_p
+    from astrbot_plugin_chat_tuning.core.persist import read_json_ex
+
+    cur = Path(tmpdir) / "cur.json"
+    cur.write_text(
+        _json_p.dumps({"version": STATE_VERSION, "recent": {}}), encoding="utf-8"
+    )
+    cur_data, cur_status = read_json_ex(cur)
+    eq("AUD-005：当前版本 → ok", cur_status, "ok")
+    eq("AUD-005：ok 返回原内容", cur_data.get("version"), STATE_VERSION)
+    miss_data, miss_status = read_json_ex(Path(tmpdir) / "definitely-missing.json")
+    eq("AUD-005：文件不存在 → missing", (miss_data, miss_status), ({}, "missing"))
+
+    newer_path = Path(tmpdir) / "newer.json"
+    newer_payload = {
+        "version": STATE_VERSION + 7,
+        "future_key": [1, 2, 3],
+        "recent": {"g": [[0, "甲", "新版数据", {}]]},
+    }
+    newer_raw = _json_p.dumps(newer_payload, ensure_ascii=False)
+    newer_path.write_text(newer_raw, encoding="utf-8")
+    newer_data, newer_status = read_json_ex(newer_path)
+    eq("AUD-005：version>STATE_VERSION → newer 且不加载", (newer_data, newer_status), ({}, "newer"))
+    eq(
+        "AUD-005：newer 保留原文件、不隔离不改名",
+        (newer_path.read_text(encoding="utf-8"), list(tmpdir.glob("newer.json.bad-*"))),
+        (newer_raw, []),
+    )
+    eq("AUD-005：read_json 兼容 newer 返回 {}", read_json(newer_path), {})
+
+    # 坏 version / 顶层非 dict 都要先隔离再回退默认
+    for _name, _raw in (
+        ("ver-str", '{"version": "1"}'),
+        ("ver-bool", '{"version": true}'),
+        ("ver-zero", '{"version": 0}'),
+        ("ver-neg", '{"version": -3}'),
+        ("ver-missing", '{"buffers": {}}'),
+        ("top-list", "[1, 2]"),
+    ):
+        _badp = Path(tmpdir) / f"{_name}.json"
+        _badp.write_text(_raw, encoding="utf-8")
+        _got, _st = read_json_ex(_badp)
+        eq(f"AUD-005：{_name} → corrupt 且不加载", (_got, _st), ({}, "corrupt"))
+        ok(
+            f"AUD-005：{_name} 已隔离为 .bad-*",
+            bool(list(tmpdir.glob(f"{_name}.json.bad-*"))) and not _badp.exists(),
+        )
+        eq(f"AUD-005：read_json 兼容 {_name} 返回 {{}}", read_json(_badp), {})
+
+    # 旧版本迁移成功 / 失败：STATE_VERSION=1 没有历史旧版本，临时抬到 2 并
+    # 注册 MIGRATIONS[1] 验证纯函数迁移链；finally 恢复原状。
+    _orig_sv = _persist_mod.STATE_VERSION
+    _orig_migrations = dict(_persist_mod.MIGRATIONS)
+    try:
+        _persist_mod.STATE_VERSION = 2
+        old_v = Path(tmpdir) / "old-mig.json"
+        old_raw = _json_p.dumps({"version": 1, "legacy": "旧字段"}, ensure_ascii=False)
+        old_v.write_text(old_raw, encoding="utf-8")
+        _mig_data, _mig_st = read_json_ex(old_v)
+        eq("AUD-005：旧版本缺迁移 → migrate_failed 且不加载", (_mig_data, _mig_st), ({}, "migrate_failed"))
+        eq(
+            "AUD-005：迁移失败保留原文件（不改名、不改内容）",
+            (old_v.read_text(encoding="utf-8"), list(tmpdir.glob("old-mig.json.bad-*"))),
+            (old_raw, []),
+        )
+
+        _persist_mod.MIGRATIONS[1] = lambda d: {**d, "migrated_flag": True}
+        _mig_data, _mig_st = read_json_ex(old_v)
+        eq("AUD-005：旧版本迁移成功 → migrated", _mig_st, "migrated")
+        eq(
+            "AUD-005：迁移结果带新版本与迁移内容",
+            (_mig_data.get("version"), _mig_data.get("migrated_flag"), _mig_data.get("legacy")),
+            (2, True, "旧字段"),
+        )
+        _src_state = {"version": 1, "legacy": "旧字段"}
+        _migrated = _persist_mod.migrate_state(_src_state, 1)
+        ok(
+            "AUD-005：migrate_state 返回新 dict 且不原地改入参",
+            _migrated is not _src_state
+            and "migrated_flag" not in _src_state
+            and _src_state.get("version") == 1
+            and _migrated.get("version") == 2,
+        )
+
+        def _boom_migration(d):
+            raise ValueError("迁移炸了")
+
+        _persist_mod.MIGRATIONS[1] = _boom_migration
+        bad_mig = Path(tmpdir) / "old-mig-boom.json"
+        bad_mig.write_text('{"version": 1}', encoding="utf-8")
+        _got, _st = read_json_ex(bad_mig)
+        eq("AUD-005：迁移抛错 → migrate_failed", (_got, _st), ({}, "migrate_failed"))
+        ok(
+            "AUD-005：迁移抛错保留原文件",
+            bad_mig.read_text(encoding="utf-8") == '{"version": 1}'
+            and not list(tmpdir.glob("old-mig-boom.json.bad-*")),
+        )
+
+        # 插件路径：新版文件 → 不加载、阻断本实例写盘、原文件不变
+        plug_newer = _m.ChatTuningPlugin(None, {"enabled": True})
+        plug_newer._state_path = newer_path
+        plug_newer._recent = {}
+        plug_newer._last_judge = {}
+        plug_newer._last_other = {}
+        plug_newer._restore_state()
+        ok(
+            "AUD-005：插件读到 newer → 不加载并阻断写盘",
+            plug_newer._state_write_blocked is True and plug_newer._recent == {},
+        )
+        plug_newer._write_snapshot_now()
+        plug_newer._write_payload({"version": STATE_VERSION, "recent": {"g": []}})
+        eq(
+            "AUD-005：newer 时 _write_snapshot_now/_write_payload 不改写原文件",
+            newer_path.read_text(encoding="utf-8"),
+            newer_raw,
+        )
+        eq("AUD-005：阻断写盘不产生 .bad-*", list(tmpdir.glob("newer.json.bad-*")), [])
+
+        # 插件路径：迁移失败同样不加载并阻断写盘（不覆盖旧文件）
+        plug_migfail = _m.ChatTuningPlugin(None, {"enabled": True})
+        plug_migfail._state_path = bad_mig
+        plug_migfail._recent = {}
+        plug_migfail._restore_state()
+        plug_migfail._write_snapshot_now()
+        ok(
+            "AUD-005：迁移失败阻断写盘并保留旧文件",
+            plug_migfail._state_write_blocked is True
+            and plug_migfail._recent == {}
+            and bad_mig.read_text(encoding="utf-8") == '{"version": 1}',
+        )
+
+        # 插件路径：迁移成功可正常恢复，并可写回新版
+        _mig_clock = _persist_mod.Clock()
+        _mig_now = time.monotonic()
+        _persist_mod.MIGRATIONS[1] = lambda d: {
+            **d,
+            "recent": {
+                "g-mig": [[_mig_clock.wall(_mig_now - 5.0), "甲", "迁移来的", {}]]
+            },
+        }
+        mig_ok = Path(tmpdir) / "old-mig-ok.json"
+        mig_ok.write_text('{"version": 1, "legacy": "旧字段"}', encoding="utf-8")
+        plug_migok = _m.ChatTuningPlugin(None, {"enabled": True})
+        plug_migok._state_path = mig_ok
+        plug_migok._recent = {}
+        plug_migok._last_judge = {}
+        plug_migok._last_other = {}
+        plug_migok._restore_state()
+        ok(
+            "AUD-005：迁移成功可正常恢复旧状态且不阻断写盘",
+            plug_migok._state_write_blocked is False
+            and len(plug_migok._recent.get("g-mig", [])) == 1,
+        )
+        plug_migok._write_snapshot_now()
+        _wrote = _json_p.loads(mig_ok.read_text(encoding="utf-8"))
+        eq(
+            "AUD-005：迁移成功后写回新版本",
+            (_wrote.get("version"), "g-mig" in _wrote.get("recent", {})),
+            (2, True),
+        )
+    finally:
+        _persist_mod.STATE_VERSION = _orig_sv
+        _persist_mod.MIGRATIONS.clear()
+        _persist_mod.MIGRATIONS.update(_orig_migrations)
+
+    # 当前版本状态照常恢复（版本治理不影响正常读取）
+    plug_cur = _m.ChatTuningPlugin(None, {"enabled": True})
+    plug_cur._state_path = cur
+    plug_cur._recent = {}
+    plug_cur._last_judge = {}
+    plug_cur._restore_state()
+    ok(
+        "AUD-005：当前版本文件照常恢复且不阻断写盘",
+        plug_cur._state_write_blocked is False,
+    )
 
     # ── 清理 ────────────────────────────────────────────────────────────────
     shutil.rmtree(tmpdir, ignore_errors=True)
