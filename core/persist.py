@@ -138,12 +138,15 @@ def atomic_write_json(path: Path, payload: dict) -> None:
         raise
 
 
-def _quarantine(path: Path, reason: str) -> None:
-    """把坏状态文件改名备份，并打一条 warning（不抛）。
+def _quarantine(path: Path, reason: str) -> bool:
+    """把坏状态文件改名备份，并打一条 warning（不抛）。返回是否隔离成功。
 
     为什么改名而不是删：状态文件里有「被无视次数 / 闭嘴到期时间」这类
     下次还能接上的信息，用户/维护者可能想看一眼坏在哪。改名后下一次写盘
     会生成新文件，插件照常加载（T-CT-07）。
+
+    隔离失败时返回 False：调用方必须把它当成"原文件仍在原地、不能覆盖"，
+    阻断本次运行的写盘（AUD-005）。
     """
     path = Path(path)
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
@@ -155,12 +158,14 @@ def _quarantine(path: Path, reason: str) -> None:
             reason,
             backup.name,
         )
+        return True
     except OSError as exc:
         logger.warning(
             "[chat_tuning] 状态文件损坏（%s），备份失败（%s），按默认状态继续",
             reason,
             exc,
         )
+        return False
 
 
 def clip_recent_text(text: object, limit: int = RECENT_TEXT_MAX) -> str:
@@ -223,11 +228,14 @@ def read_json_ex(path: Path) -> tuple[dict, str]:
     status 取值：
     - `"ok"`：版本等于 `STATE_VERSION`，`data` 为文件内容。
     - `"missing"`：文件不存在，`data == {}`。
-    - `"unreadable"`：读取失败（OSError / 非 UTF-8），`data == {}`，不改名。
+    - `"unreadable"`：读取失败（OSError），`data == {}`，不改名、不加载；
+      本实例必须阻断后续写盘（原文件可能只是暂时读不出来，不能覆盖）。
     - `"newer"`：`version > STATE_VERSION`。**不加载、不隔离、不改名**，
       保留原文件（降级版不能覆盖新版状态）；本实例必须阻断后续写盘。
     - `"corrupt"`：JSON 解析失败 / 顶层非 dict / version 缺失、非整数或非正。
-      先改名 `*.bad-<ts>` 隔离再返回 `{}`。
+      或文件不是有效 UTF-8。先改名 `*.bad-<ts>` 隔离再返回 `{}`。
+    - `"corrupt_unquarantined"`：内容损坏但隔离（改名备份）失败。原文件
+      仍在原地、内容未知，本实例必须阻断后续写盘，不能覆盖它。
     - `"migrated"`：合法的旧版本（正整数 < STATE_VERSION）经 `migrate_state`
       迁移成功，`data` 是迁到当前版本后的结果（可正常使用并写回）。
     - `"migrate_failed"`：旧版本迁移失败。不加载、不改名、保留原文件；
@@ -240,24 +248,36 @@ def read_json_ex(path: Path) -> tuple[dict, str]:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return {}, "missing"
-    except (OSError, UnicodeDecodeError) as exc:
-        logger.warning("[chat_tuning] 状态文件读取失败（%s），按默认状态继续", exc)
+    except UnicodeDecodeError as exc:
+        if not _quarantine(path, f"不是有效的 UTF-8：{exc}"):
+            return {}, "corrupt_unquarantined"
+        return {}, "corrupt"
+    except OSError as exc:
+        logger.warning(
+            "[chat_tuning] 状态文件读取失败（%s），不加载并保留原文件，"
+            "本次运行不写盘",
+            exc,
+        )
         return {}, "unreadable"
     try:
         data = json.loads(raw)
     except (ValueError, TypeError) as exc:
-        _quarantine(path, f"JSON 解析失败：{exc}")
+        if not _quarantine(path, f"JSON 解析失败：{exc}"):
+            return {}, "corrupt_unquarantined"
         return {}, "corrupt"
     if not isinstance(data, dict):
-        _quarantine(path, "顶层不是 JSON 对象")
+        if not _quarantine(path, "顶层不是 JSON 对象"):
+            return {}, "corrupt_unquarantined"
         return {}, "corrupt"
     version = data.get("version")
     # bool 是 int 的子类，`True` 不能当成版本 1。
     if isinstance(version, bool) or not isinstance(version, int):
-        _quarantine(path, f"version 不是整数：{version!r}")
+        if not _quarantine(path, f"version 不是整数：{version!r}"):
+            return {}, "corrupt_unquarantined"
         return {}, "corrupt"
     if version <= 0:
-        _quarantine(path, f"version 非正：{version!r}")
+        if not _quarantine(path, f"version 非正：{version!r}"):
+            return {}, "corrupt_unquarantined"
         return {}, "corrupt"
     if version > STATE_VERSION:
         logger.warning(

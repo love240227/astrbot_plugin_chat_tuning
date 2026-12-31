@@ -7768,6 +7768,67 @@ def _test_persist() -> None:
         )
         eq(f"AUD-005：read_json 兼容 {_name} 返回 {{}}", read_json(_badp), {})
 
+    # 非 UTF-8 文件按损坏处理：隔离 .bad-* 后回退默认
+    nonutf8 = Path(tmpdir) / "nonutf8.json"
+    nonutf8.write_bytes(b"\xff\xfe\x00bad")
+    _nu_data, _nu_st = read_json_ex(nonutf8)
+    eq("AUD-005：非 UTF-8 → corrupt 且不加载", (_nu_data, _nu_st), ({}, "corrupt"))
+    ok(
+        "AUD-005：非 UTF-8 已隔离为 .bad-*",
+        bool(list(tmpdir.glob("nonutf8.json.bad-*"))) and not nonutf8.exists(),
+    )
+
+    # 读取失败（路径是目录）→ unreadable：不隔离、不加载；插件阻断写盘
+    unreadable_dir = Path(tmpdir) / "unreadable.json"
+    unreadable_dir.mkdir()
+    _ur_data, _ur_st = read_json_ex(unreadable_dir)
+    eq("AUD-005：读取 OSError → unreadable 且不加载", (_ur_data, _ur_st), ({}, "unreadable"))
+    ok("AUD-005：unreadable 不隔离原路径", unreadable_dir.is_dir())
+
+    # 损坏但隔离失败 → corrupt_unquarantined：保留原文件
+    import os as _os_p
+
+    badq = Path(tmpdir) / "badq.json"
+    badq.write_text("{ 这不是 json", encoding="utf-8")
+    _orig_replace = _os_p.replace
+
+    def _replace_boom(*_a, **_k):
+        raise OSError("replace denied")
+
+    _os_p.replace = _replace_boom
+    try:
+        _q_data, _q_st = read_json_ex(badq)
+        eq(
+            "AUD-005：隔离失败 → corrupt_unquarantined 且不加载",
+            (_q_data, _q_st),
+            ({}, "corrupt_unquarantined"),
+        )
+        ok(
+            "AUD-005：隔离失败保留原文件",
+            badq.exists() and badq.read_text(encoding="utf-8") == "{ 这不是 json",
+        )
+        plug_q = _m.ChatTuningPlugin(None, {"enabled": True})
+        plug_q._state_path = badq
+        plug_q._restore_state()
+        plug_q._write_snapshot_now()
+        ok(
+            "AUD-005：隔离失败阻断插件写盘并保留原文件",
+            plug_q._state_write_blocked is True
+            and badq.read_text(encoding="utf-8") == "{ 这不是 json",
+        )
+    finally:
+        _os_p.replace = _orig_replace
+
+    # 插件路径：unreadable 时阻断写盘，不改原对象
+    plug_ur = _m.ChatTuningPlugin(None, {"enabled": True})
+    plug_ur._state_path = unreadable_dir
+    plug_ur._restore_state()
+    plug_ur._write_snapshot_now()
+    ok(
+        "AUD-005：unreadable 阻断插件写盘",
+        plug_ur._state_write_blocked is True and unreadable_dir.is_dir(),
+    )
+
     # 旧版本迁移成功 / 失败：STATE_VERSION=1 没有历史旧版本，临时抬到 2 并
     # 注册 MIGRATIONS[1] 验证纯函数迁移链；finally 恢复原状。
     _orig_sv = _persist_mod.STATE_VERSION

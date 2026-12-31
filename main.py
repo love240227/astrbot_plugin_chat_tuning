@@ -2069,7 +2069,12 @@ class ChatTuningPlugin(Star):
         # AUD-005：区分读取结果。新版文件 / 迁移失败 → 不加载、保留原文件，
         # 并阻断本实例后续所有写盘，避免降级版代码把新版状态覆盖掉。
         data, status = read_json_ex(self._state_path)
-        self._state_write_blocked = status in ("newer", "migrate_failed")
+        self._state_write_blocked = status in (
+            "newer",
+            "migrate_failed",
+            "unreadable",
+            "corrupt_unquarantined",
+        )
         self._state_write_blocked_warned = False
         if not data:
             return
