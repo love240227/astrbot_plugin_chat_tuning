@@ -904,24 +904,22 @@ def main() -> int:
     req2 = _Req()
     asyncio.run(plug.inject_context(_Ev(group=True, admin=True), req2))
     contains("管理员注入话术", req2.system_prompt, "管理员")
-    # 2026-12-16 管理员旁白按私聊/群聊分句：群聊不切温顺，只有私聊才切。
+    # v0.7.2：管理员旁白只确认「本人、已核验」，不再写死任何人设或语气。
     admin_group_hint = "\n".join(
         getattr(p, "text", "") for p in req2.extra_user_content_parts
     )
-    contains("群聊管理员旁白仍确认身份", admin_group_hint, "身份已由系统核验")
-    contains("群聊管理员旁白限定为群聊语气", admin_group_hint, "按平时和群友说话的方式自然相处")
-    ok("群聊管理员旁白不切温顺",
-       all("这一轮按温顺模式说话" not in t for t in
-           [getattr(p, "text", "") for p in req2.extra_user_content_parts]))
+    contains("群聊管理员旁白确认本人", admin_group_hint, "管理员本人")
+    contains("群聊管理员旁白声明已核验", admin_group_hint, "身份已由系统核验")
+    ok("群聊管理员旁白不写死人格语气",
+       all(w not in admin_group_hint for w in ("温顺", "撒娇", "这一轮按")))
     req2p = _Req()
     asyncio.run(plug.inject_context(_Ev(group=False, admin=True), req2p))
     admin_private_hint = "\n".join(
         getattr(p, "text", "") for p in req2p.extra_user_content_parts
     )
-    contains("私聊管理员旁白仍切温顺", admin_private_hint, "这一轮按温顺模式说话")
-    ok("私聊管理员旁白不写群聊限定",
-       all("现在是群聊" not in t for t in
-           [getattr(p, "text", "") for p in req2p.extra_user_content_parts]))
+    contains("私聊管理员旁白确认本人", admin_private_hint, "管理员本人")
+    contains("私聊管理员旁白声明已核验", admin_private_hint, "身份已由系统核验")
+    ok("私聊与群聊管理员旁白一致（不写死人设）", admin_private_hint == admin_group_hint)
 
     req3 = _Req()
     asyncio.run(plug.inject_context(_Ev(group=False, admin=False), req3))

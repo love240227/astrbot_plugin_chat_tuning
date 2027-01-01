@@ -2,7 +2,7 @@
 
 AstrBot 群聊调优插件：让机器人在群里更像群友——把同一个人的连发消息合并成一次回应、按语义判断要不要主动接话、控制参与时机与发送节奏。
 
-- 当前版本：**v0.7.1**
+- 当前版本：**v0.7.2**
 - 许可证：MIT License（见 [LICENSE](LICENSE)）
 - 包名：`astrbot_plugin_chat_tuning`
 
