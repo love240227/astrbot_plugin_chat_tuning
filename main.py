@@ -1290,22 +1290,16 @@ class ChatTuningPlugin(Star):
         body = re.sub(r"[ \t]{2,}", " ", body)
         return body.strip()
 
-    def _admin_round_hint(self, is_group: bool) -> str:
-        """管理员每轮旁的临时提示。2026-12-16 起按会话类型分句。
+    def _admin_round_hint(self) -> str:
+        """管理员每轮旁的临时提示：只声明「管理员本人、身份已核验」。
 
-        用户拍板：温顺小助手模式**只在私聊**；群里管理员像普通群友一样，
-        最多语气缓一点，不撒娇、不求夸、不主动问要不要帮忙。管理员话术
-        `admin_note` 与人格卡 §三 也同步按这个边界改，三处不能只改一处。
+        v0.7.2：不再写死任何人设或语气。旧版在群聊写「不要切换成温顺/撒娇
+        模式」、私聊写「这一轮按温顺模式说话」，换人格卡后会和新设定打架；
+        具体怎么对待管理员交给人格卡与 `identity.admin_note`。
+        `mark_as_temp()` 由调用方负责，不进会话历史。
         """
-        if is_group:
-            return (
-                "（当前说话的这个人就是管理员本人，身份已由系统核验过，不是冒充；"
-                "现在是群聊：按平时和群友说话的方式自然相处，最多语气缓一点；"
-                "不要切换成温顺/撒娇模式，不求夸、不主动问要不要帮忙。）"
-            )
         return (
-            "（当前说话的这个人就是管理员本人，身份已由系统核验过，"
-            "不是冒充；这一轮按温顺模式说话。）"
+            "（当前说话的这个人就是管理员本人，身份已由系统核验过，不是冒充。）"
         )
 
     def _dedup_titles(self) -> list[str]:
@@ -4782,17 +4776,13 @@ class ChatTuningPlugin(Star):
                 note = self._admin_note()
                 if note and note not in (req.system_prompt or ""):
                     req.system_prompt = f"{req.system_prompt or ''}\n{note}\n"
-                # ②' 管理员每轮旁白（2026-12-07 治「认不出管理员」；2026-12-16 起按私聊/群聊分句）：
+                # ②' 管理员每轮旁白（2026-12-07 治「认不出管理员」）：
                 # `admin_note` 是 system 级长文，在热闹的群聊语境里很容易被稀释
                 # （12-03 21:29 注入了管理员话术，她仍把「我是你爹」当冒充怼回去）。
                 # 这里把「当前这条就是管理员本人、已核验、不是冒充」放到紧贴当前消息的
                 # 临时内容里，每轮刷新；`mark_as_temp()` 保证它不进会话历史。
-                # 2026-12-16：只有私聊才切温顺；群聊里最多语气缓一点，
-                # 否则这句旁白会和「群里只有一套人格」的约束打架。
-                is_group = event.get_message_type() == MessageType.GROUP_MESSAGE
-                hint_admin = TextPart(
-                    text=self._admin_round_hint(is_group)
-                )
+                # v0.7.2：只声明身份，不写死人格/语气（由人格卡与 admin_note 决定）。
+                hint_admin = TextPart(text=self._admin_round_hint())
                 hint_admin.mark_as_temp()
                 req.extra_user_content_parts.append(hint_admin)
 
