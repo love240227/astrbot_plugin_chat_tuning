@@ -155,7 +155,19 @@ class Presence:
     # 状态不落盘的后果比看起来严重：面板改一次配置 = 插件重建一次
     # ⇒ 闭嘴期清零 ⇒ 刚被叫闭嘴、改个参数就又开始说话。
 
-    def snapshot(self, clock) -> dict:
+    def prune(self, now: float) -> int:
+        """清理已过期的静默记录，返回移除的会话数。"""
+        now_val = float(now)
+        expired = [
+            umo for umo, ts in self._muted_until.items() if not ts or ts <= now_val
+        ]
+        for umo in expired:
+            self._muted_until.pop(umo, None)
+        return len(expired)
+
+    def snapshot(self, clock, now: float | None = None) -> dict:
+        if now is not None:
+            self.prune(now)
         return {
             "muted": {
                 umo: clock.wall(ts) for umo, ts in self._muted_until.items() if ts

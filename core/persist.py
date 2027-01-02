@@ -92,16 +92,17 @@ ACTIVITY_TTL = 3600.0
 class Clock:
     """monotonic ↔ 墙钟的换算器。
 
-    `offset` 在进程生命周期内是常量（`time.time()` 与 `time.monotonic()`
-    同时前进），所以只在构造时算一次。
+    每次换算实时采样 `(time.time(), time.monotonic())`，避免休眠唤醒或
+    NTP 校时后冻结的 `offset` 产生墙钟漂移。
     """
 
-    def __init__(self) -> None:
-        self.offset = time.time() - time.monotonic()
+    @property
+    def offset(self) -> float:
+        return time.time() - time.monotonic()
 
     def wall(self, mono: float) -> float:
         """monotonic → 墙钟（用于存盘）。"""
-        return float(mono) + self.offset
+        return time.time() - (time.monotonic() - float(mono))
 
     def mono(self, wall: float, now_mono: float) -> float:
         """墙钟 → 当前进程的 monotonic（用于载入）。
@@ -400,17 +401,17 @@ def build_snapshot(
         "buffers": deb.snapshot(clock),
         # 给 `now` 让 ActivityTracker 顺手 prune 过期戳/空会话。
         "activity": activity.snapshot(clock, now=now),
-        "gate": gate.snapshot(clock),
+        "gate": gate.snapshot(clock, now=now),
         # `_recent` 与 `_last_judge` 结构简单，直接在这里转（见上方裁剪口径）。
         "recent": recent_out,
         "last_judge": last_judge_out,
     }
     if presence is not None:
-        payload["presence"] = presence.snapshot(clock)
+        payload["presence"] = presence.snapshot(clock, now=now)
     if last_other_out:
         payload["last_other"] = last_other_out
     if thread is not None:
-        payload["thread"] = thread.snapshot(clock)
+        payload["thread"] = thread.snapshot(clock, now=now)
     return payload
 
 

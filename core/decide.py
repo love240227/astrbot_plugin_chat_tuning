@@ -654,6 +654,23 @@ class ReplyGate:
         else:
             self._states.pop(umo, None)
 
+    def prune(self, now: float) -> int:
+        """清理过期预占及已过冷却窗口的陈旧条目，返回移除的会话数。"""
+        now_val = float(now)
+        keep_window = max(self.cooldown, self.min_interval, 0.0)
+        if keep_window <= 0.0:
+            keep_window = 3600.0
+        removed = 0
+        for umo in list(self._states.keys()):
+            self._expire(umo, now_val)
+            st = self._states.get(umo)
+            if st is None or st.reserved is not None:
+                continue
+            if st.last_reply <= -1e9 or (now_val - st.last_reply) > keep_window:
+                self._states.pop(umo, None)
+                removed += 1
+        return removed
+
     # ── 落盘 ────────────────────────────────────────────────────────────────
     #
     # 频率闸门只落 `last_reply`（转墙钟）：面板改一次配置就 reload 一次，
@@ -661,7 +678,9 @@ class ReplyGate:
     # 预占 `reserved` 只在内存；旧快照里的 `pending_ack` / `ignored_streak` /
     # `penalty` / `penalty_at` 直接忽略。
 
-    def snapshot(self, clock) -> dict:
+    def snapshot(self, clock, now: float | None = None) -> dict:
+        if now is not None:
+            self.prune(now)
         out: dict[str, dict] = {}
         for umo, st in self._states.items():
             # 只读探测/被拦的 reserve 都不建条目；但释放或过期后会留下
@@ -691,13 +710,17 @@ class ReplyGate:
             self._states[str(umo)] = _GateState(last_reply=min(last_reply, now))
 
 
+DEFAULT_THRESHOLD_LOW = 0.56
+DEFAULT_THRESHOLD_HIGH = 0.61
+
+
 def dynamic_threshold(
     base: float,
     density: float,
     *,
     enable: bool,
-    low: float = 0.60,
-    high: float = 0.85,
+    low: float = DEFAULT_THRESHOLD_LOW,
+    high: float = DEFAULT_THRESHOLD_HIGH,
 ) -> float:
     """按群热度调阈值：冷清时更主动（阈值低），热闹时更克制（阈值高）。
 
