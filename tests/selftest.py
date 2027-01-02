@@ -2807,14 +2807,23 @@ def main() -> int:
         def __init__(self) -> None:
             super().__init__(admin=True)
             self.stopped = False
+            self.call_llm = False
 
         def stop_event(self) -> None:
             self.stopped = True
 
+        def should_call_llm(self, value) -> None:
+            self.call_llm = bool(value)
+
     ev_stop = _EvStop()
     ev_stop.message_str = "闭嘴"
     asyncio.run(_drain(plug_w.on_message(ev_stop)))
-    ok("「@ 着说闭嘴」本条不回复", ev_stop.stopped is True)
+    ok(
+        "「@ 着说闭嘴」本条不回复且不 stop_event（AUD-038）",
+        ev_stop.stopped is False
+        and ev_stop.call_llm is True
+        and ev_stop.is_at_or_wake_command is False,
+    )
     plug_w.presence.clear_mute("g")
 
     print("== 19b. 戳一戳 ==")
@@ -3129,15 +3138,26 @@ def main() -> int:
         await _drain(p.on_message(ev))
         return (
             ev.stopped,
+            ev.call_llm,
+            ev.is_at_or_wake_command,
             len(calls),
             p.presence.muted_left(ev.unified_msg_origin, m.now_monotonic()),
         )
 
-    p_stop, p_calls, p_left = asyncio.run(_penetrate_case(False))
-    ok("默认不穿透：@ 被停", p_stop and p_calls == 0)
+    p_stop, p_llm, p_wake_flag, p_calls, p_left = asyncio.run(_penetrate_case(False))
+    ok(
+        "默认不穿透：@ 被压制且不 stop_event（AUD-038）",
+        p_stop is False
+        and p_llm is True
+        and p_wake_flag is False
+        and p_calls == 0,
+    )
     ok("默认不穿透：静默仍在", p_left > 0)
-    p2_stop, p2_calls, p2_left = asyncio.run(_penetrate_case(True))
-    ok("at_penetrate=true：@ 可回", not p2_stop and p2_calls == 1)
+    p2_stop, p2_llm, p2_wake_flag, p2_calls, p2_left = asyncio.run(_penetrate_case(True))
+    ok(
+        "at_penetrate=true：@ 可回",
+        not p2_stop and not p2_llm and p2_wake_flag and p2_calls == 1,
+    )
     eq("穿透后解除静默", p2_left, 0.0)
 
     # 自动唤醒（AgentWakeupEvent）：不是用户发言，不记账/防抖/主动接话；
@@ -7005,7 +7025,12 @@ def main() -> int:
 
     asyncio.run(_run_mc())
     ok("DELTA-04：管理员闭嘴立即取消在途候选", _cand_mc.cancelled is True and _cand_mc.settled is True)
-    ok("DELTA-04：管理员闭嘴触发 stop_event 而非并入候选", _ev_mc.stopped is True)
+    ok(
+        "DELTA-04：管理员闭嘴压制本条回复且不并入候选、不 stop_event（AUD-038）",
+        _ev_mc.stopped is False
+        and _ev_mc.call_llm is True
+        and _ev_mc.is_at_or_wake_command is False,
+    )
     ok("DELTA-04：管理员闭嘴写入静默期", _p_mc.presence.muted_left(_umo_mc, m.now_monotonic()) > 0)
 
     # 5) DELTA-05：Presence/ThreadTracker/ReplyGate snapshot(clock, now) 裁剪过期项 + Clock 防漂移
@@ -7056,6 +7081,315 @@ def main() -> int:
         (dynamic_threshold(0.6, 0.0, enable=True), dynamic_threshold(0.6, 1.0, enable=True)),
         (0.56, 0.61),
     )
+
+    # ── v0.7.4：AUD-038 / AUD-051 / AUD-113 回归 ─────────────────────────────
+    print("== 45. v0.7.4 审计修复回归（AUD-038 / AUD-051 / AUD-113） ==")
+
+    # 1) AUD-038：静默期 @ 带分享卡片/视频时不 stop_event，下游被动记录可执行，
+    #    同时压制本轮 LLM 回复（call_llm=True 且 is_at_or_wake_command=False），
+    #    并保持 AgentWakeupEvent 静默期仍 stop_event。
+    async def _aud038_pipeline_case():
+        p = _make_plug(_FakeProvider(high))
+        p.config["participation"]["mute_at_penetrate"] = False
+        umo = "snowluma:GroupMessage:1000000001"
+        p.presence.note_mute(umo, m.now_monotonic())
+        deb_called = []
+
+        async def _spy_deb(*a, **k):
+            deb_called.append(True)
+
+        p._debounce = _spy_deb
+
+        # 构造带分享卡片与视频组件的 @ 消息（占位号）
+        card_comp = m.Json(data={"prompt": "[QQ小程序]测试卡片"})
+        video_comp = m.Video(file="sample.mp4")
+        ev = _EvX(
+            umo=umo,
+            sender="1000000002",
+            mid="aud038-card-1",
+            text="看看这个视频",
+            wake=True,
+            components=[card_comp, video_comp],
+        )
+
+        await _drain(p.on_message(ev))
+
+        # 模拟 AstrBot ProcessStage：仅当 not event.is_stopped() 才运行下游 handler
+        downstream = {"mg_buffered": False, "lp_pending": False, "lp_woke_llm": False, "mm_video_pending": False}
+        if not ev.is_stopped():
+            # MG(90)：只要事件没被 stop 且没标 _MERGED_INTO/_DUPLICATE，就会缓冲
+            if not ev.get_extra("_chat_tuning_merged_into") and not ev.get_extra("_chat_tuning_duplicate"):
+                downstream["mg_buffered"] = True
+            # LP(50)：无条件记录 pending；仅当 is_at_or_wake_command 为真才唤醒 LLM
+            downstream["lp_pending"] = True
+            downstream["lp_woke_llm"] = bool(ev.is_at_or_wake_command)
+            # MM(40)：仅当 not is_at_or_wake_command 才记录未触发 LLM 的视频 pending
+            if not ev.is_at_or_wake_command:
+                downstream["mm_video_pending"] = True
+
+        # 模拟 ProcessStage LLM gate：`not event.is_stopped() and event.is_at_or_wake_command and not event.call_llm`
+        would_call_default_llm = (
+            not ev.is_stopped()
+            and bool(ev.is_at_or_wake_command)
+            and not bool(ev.call_llm)
+        )
+        return ev, deb_called, downstream, would_call_default_llm
+
+    _ev38, _deb38, _ds38, _llm38 = asyncio.run(_aud038_pipeline_case())
+    eq("AUD-038：静默期 @ 不调用 stop_event", _ev38.is_stopped(), False)
+    eq("AUD-038：静默期 @ 压制默认 LLM（call_llm=True）", _ev38.call_llm, True)
+    eq("AUD-038：静默期 @ 清除唤醒位（is_at_or_wake_command=False）", _ev38.is_at_or_wake_command, False)
+    eq("AUD-038：静默期 @ 不进入防抖", _deb38, [])
+    eq("AUD-038：下游 memory_growth 仍可入缓冲", _ds38["mg_buffered"], True)
+    eq("AUD-038：下游 link_parse 仍可记 pending", _ds38["lp_pending"], True)
+    eq("AUD-038：下游 link_parse 不会在静默期唤醒 LLM", _ds38["lp_woke_llm"], False)
+    eq("AUD-038：下游 media_memory 仍可记视频 pending", _ds38["mm_video_pending"], True)
+    eq("AUD-038：AstrBot ProcessStage 不会触发默认 LLM", _llm38, False)
+
+    # AUD-038：防抖等待期间进入静默期（_wait_window / 放行前复查）同样不 stop_event 且清唤醒位
+    async def _aud038_wait_mute_case():
+        p = _make_plug(_FakeProvider(high))
+        p.config["debounce"] = {"enable": True, "window_ms": 2000, "max_wait_ms": 4000, "dynamic": False}
+        p.deb = Debouncer(window=2.0, max_wait=4.0, dynamic=False)
+        umo = "snowluma:GroupMessage:1000000003"
+        ev = _EvX(umo=umo, sender="1000000002", mid="aud038-wait-1", text="在吗", wake=True)
+        task = asyncio.create_task(_drain(p.on_message(ev)))
+        await asyncio.sleep(0.05)
+        p.presence.note_mute(umo, m.now_monotonic())
+        await task
+        return ev
+
+    _ev38_wait = asyncio.run(_aud038_wait_mute_case())
+    eq("AUD-038：防抖等待遇静默不 stop_event", _ev38_wait.is_stopped(), False)
+    eq("AUD-038：防抖等待遇静默压制默认 LLM", _ev38_wait.call_llm, True)
+    eq("AUD-038：防抖等待遇静默清除唤醒位", _ev38_wait.is_at_or_wake_command, False)
+
+    # 2) AUD-051：全仓日志脱敏（群号/私聊 QQ/判官原始输出/凭据/孤儿 holder）
+    class _FakeLogger:
+        def __init__(self) -> None:
+            self.records: list[tuple[str, str]] = []
+
+        def _fmt(self, msg, args) -> str:
+            text = str(msg)
+            if args:
+                try:
+                    text = text % args
+                except Exception:  # noqa: BLE001
+                    text = f"{text} {args}"
+            return text
+
+        def debug(self, msg, *args, **kwargs) -> None:
+            self.records.append(("DEBUG", self._fmt(msg, args)))
+
+        def info(self, msg, *args, **kwargs) -> None:
+            self.records.append(("INFO", self._fmt(msg, args)))
+
+        def warning(self, msg, *args, **kwargs) -> None:
+            self.records.append(("WARNING", self._fmt(msg, args)))
+
+        def error(self, msg, *args, **kwargs) -> None:
+            self.records.append(("ERROR", self._fmt(msg, args)))
+
+    def _with_fake_logger(fn):
+        rec = _FakeLogger()
+        orig = m.logger
+        m.logger = rec
+        try:
+            res = fn(rec)
+            return res, rec.records
+        finally:
+            m.logger = orig
+
+    # 2a) 群聊 + 私聊日志不得泄露完整 QQ/群号（占位号 1000000001 / 1000000002）
+    def _case_mask_logs(rec):
+        p = _make_plug(_FakeProvider(high))
+        p.config["debounce"] = {"enable": True, "window_ms": 20, "max_wait_ms": 40, "dynamic": False, "private_chat": True}
+        p.deb = Debouncer(window=0.02, max_wait=0.04, dynamic=False)
+        umo_g = "snowluma:GroupMessage:1000000001"
+        umo_p = "snowluma:FriendMessage:1000000002"
+        p.presence.note_mute(umo_g, m.now_monotonic())
+        ev_g = _EvX(umo=umo_g, sender="1000000005", mid="aud051-g1", text="在吗", wake=True)
+        ev_p = _EvX(umo=umo_p, sender="1000000002", mid="aud051-p1", text="私聊测试", wake=True, group=False)
+        asyncio.run(_drain(p.on_message(ev_g)))
+        asyncio.run(_drain(p.on_message(ev_p)))
+        # 孤儿窗口告警里的 holder（含完整 UMO）也必须打码
+        p.deb.open(umo_g, "旧消息", f"{umo_g}|999999999", m.now_monotonic() - 100.0, "甲", sender_id="1000000005")
+        p.presence.clear_mute(umo_g)
+        ev_orphan = _EvX(umo=umo_g, sender="1000000005", mid="aud051-o1", text="新消息", wake=True)
+        asyncio.run(_drain(p.on_message(ev_orphan)))
+        return True
+
+    _, _logs51_id = _with_fake_logger(_case_mask_logs)
+    _joined51_id = "\n".join(msg for _, msg in _logs51_id)
+    ok("AUD-051：日志中有脱敏群标识 [群10****01]", "[群10****01]" in _joined51_id)
+    ok("AUD-051：日志中有脱敏私聊标识 [私10****02]", "[私10****02]" in _joined51_id)
+    ok("AUD-051：日志不泄露完整群号 1000000001", "1000000001" not in _joined51_id)
+    ok("AUD-051：日志不泄露完整私聊 QQ 1000000002", "1000000002" not in _joined51_id)
+    ok("AUD-051：日志不泄露发送者 QQ 1000000005", "1000000005" not in _joined51_id)
+    ok("AUD-051：孤儿窗口 holder 不泄露原号 999999999", "999999999" not in _joined51_id)
+
+    # 2b) 判官输出无法解析：模型原文不进日志、不进 _last_block_reason、不进 /调优状态
+    _secret_raw = "机密聊天原文_SECRET_RAW_BODY_1000000009 Bearer supersecret_tok_987654"
+
+    def _case_judge_parse_fail(rec):
+        p = _make_plug(_FakeProvider(_secret_raw))
+        umo = "snowluma:GroupMessage:1000000001"
+        ev = _EvX(umo=umo, sender="1000000002", mid="aud051-j1", text="这个游戏好好玩啊", wake=False)
+        p._recent[umo] = [
+            (m.now_monotonic() - 10.0, "甲", "最近在玩什么", {"hm": "10:00"}),
+            (m.now_monotonic() - 5.0, "乙", "这个游戏好好玩啊", {"hm": "10:01"}),
+        ]
+        asyncio.run(p._maybe_active(ev, umo, "这个游戏好好玩啊", m.now_monotonic()))
+        ev_admin = _EvX(umo=umo, sender="1000000002", mid="aud051-st", text="/调优状态", admin=True, wake=True)
+        out = []
+
+        async def _run_status():
+            async for res in p.status_command(ev_admin):
+                out.append(str(res))
+
+        asyncio.run(_run_status())
+        return p._last_block_reason.get(umo, ""), "\n".join(out)
+
+    (_br51, _st51), _logs51_parse = _with_fake_logger(_case_judge_parse_fail)
+    _joined51_parse = "\n".join(msg for _, msg in _logs51_parse)
+    ok("AUD-051：判官解析失败 reason 只含 len 与 sha1", "判断输出无法解析" in _br51 and "len=" in _br51 and "sha1=" in _br51)
+    ok("AUD-051：判官解析失败原文不进 block_reason", "SECRET_RAW_BODY" not in _br51 and "1000000009" not in _br51 and "supersecret" not in _br51)
+    ok("AUD-051：判官解析失败原文不进 /调优状态", "SECRET_RAW_BODY" not in _st51 and "1000000009" not in _st51)
+    ok("AUD-051：判官解析失败原文不进日志", "SECRET_RAW_BODY" not in _joined51_parse and "1000000009" not in _joined51_parse and "supersecret" not in _joined51_parse)
+
+    # 2c) 判官异常含凭据与 QQ + 判官 JSON reason 含 QQ/token：一律脱敏
+    def _case_judge_exc_and_reason(rec):
+        umo = "snowluma:GroupMessage:1000000001"
+        p_exc = _make_plug(
+            _FakeProvider(
+                RuntimeError("HTTP 401 Authorization: Bearer sk_test_secret_123456 token=9988776655 qq=1000000008")
+            )
+        )
+        p_exc._recent[umo] = [
+            (m.now_monotonic() - 10.0, "甲", "hello", {"hm": "10:00"}),
+            (m.now_monotonic() - 5.0, "乙", "聊聊这个游戏吧", {"hm": "10:01"}),
+        ]
+        ev1 = _EvX(umo=umo, sender="1000000002", mid="aud051-e1", text="聊聊这个游戏吧", wake=False)
+        asyncio.run(p_exc._maybe_active(ev1, umo, "聊聊这个游戏吧", m.now_monotonic()))
+
+        raw_with_qq = (
+            '{"relevance": 9, "willingness": 9, "social": 8, "timing": 8, '
+            '"continuity": 8, "must": false, "grounded": true, "adds": true, '
+            '"reason": "用户 1000000007 带 token=my_secret_val 在聊游戏"}'
+        )
+        p_ok = _make_plug(_FakeProvider(raw_with_qq))
+        p_ok._recent[umo] = list(p_exc._recent[umo])
+        ev2 = _EvX(umo=umo, sender="1000000002", mid="aud051-e2", text="聊聊这个游戏吧", wake=False)
+        asyncio.run(p_ok._maybe_active(ev2, umo, "聊聊这个游戏吧", m.now_monotonic()))
+        return p_exc._last_block_reason.get(umo, "")
+
+    _br51_exc, _logs51_exc = _with_fake_logger(_case_judge_exc_and_reason)
+    _joined51_exc = "\n".join(msg for _, msg in _logs51_exc)
+    ok(
+        "AUD-051：判官异常日志打码 Authorization/token/QQ",
+        "sk_test_secret_123456" not in _joined51_exc
+        and "9988776655" not in _joined51_exc
+        and "1000000008" not in _joined51_exc
+        and "Authorization: ***" in _joined51_exc,
+    )
+    ok(
+        "AUD-051：判官异常 block_reason 不含明文凭据与 QQ",
+        "sk_test_secret_123456" not in _br51_exc
+        and "9988776655" not in _br51_exc
+        and "1000000008" not in _br51_exc,
+    )
+    ok(
+        "AUD-051：判官 JSON reason 里的 QQ 与 token 在日志中脱敏",
+        "1000000007" not in _joined51_exc
+        and "my_secret_val" not in _joined51_exc
+        and "10****07" in _joined51_exc,
+    )
+
+    # 3) AUD-113：高频每消息未接话降级为 DEBUG（0 条 INFO），关键动作与熔断保持 INFO/WARNING
+    def _case_aud113_noise(rec):
+        umo = "snowluma:GroupMessage:1000000001"
+        now = m.now_monotonic()
+        base_recent = [(now - 5.0, "甲", "今天天气不错", {"hm": "10:00"}), (now - 2.0, "乙", "吃啥好呢", {"hm": "10:01"})]
+        raw_ungrounded = (
+            '{"relevance": 9, "willingness": 9, "social": 8, "timing": 8, '
+            '"continuity": 8, "must": false, "grounded": false, "adds": true, "reason": "没看清"}'
+        )
+        p1 = _make_plug(_FakeProvider(low))
+        p1._recent[umo] = list(base_recent)
+        p2 = _make_plug(_FakeProvider(low))
+        p2._recent[umo] = list(base_recent)
+        p3 = _make_plug(_FakeProvider(raw_ungrounded))
+        p3._recent[umo] = list(base_recent)
+        p4 = _make_plug(_FakeProvider(high))
+        p4._recent[umo] = list(base_recent)
+        p4.gate.note_reply(umo, now + 15)
+        p5 = _make_plug(_FakeProvider(high))
+        p5._recent[umo] = list(base_recent)
+        p5._judge_inflight = {umo: now + 25}
+        # 清掉构造期启动配置审阅日志，只测每消息处理路径本身。
+        rec.records.clear()
+
+        # 3a) 预筛失败（空文本/纯符号）→ 0 INFO
+        asyncio.run(p1._maybe_active(_EvX(umo=umo, sender="1000000002", mid="n1", text="..."), umo, "...", now))
+        # 3b) 粗筛失败（太短）→ 0 INFO
+        asyncio.run(p1._maybe_active(_EvX(umo=umo, sender="1000000002", mid="n2", text="嗯"), umo, "嗯", now + 1))
+        # 3c) 判官低分不接 → 0 INFO
+        asyncio.run(p2._maybe_active(_EvX(umo=umo, sender="1000000002", mid="n3", text="吃啥好呢今晚"), umo, "吃啥好呢今晚", now + 2))
+        # 3d) 判官 grounded=false 不接 → 0 INFO
+        asyncio.run(p3._maybe_active(_EvX(umo=umo, sender="1000000002", mid="n4", text="这个怎么弄啊"), umo, "这个怎么弄啊", now + 10))
+        # 3e) 频率闸门冷却拦截 → 0 INFO
+        asyncio.run(p4._maybe_active(_EvX(umo=umo, sender="1000000002", mid="n5", text="这个游戏真好玩啊"), umo, "这个游戏真好玩啊", now + 20))
+        # 3f) 判官在途跳过 → 0 INFO
+        asyncio.run(p5._maybe_active(_EvX(umo=umo, sender="1000000002", mid="n6", text="这个游戏真好玩啊"), umo, "这个游戏真好玩啊", now + 26))
+
+        return (
+            p1._bucket_stats.get("判官不接", 0),
+            p2._bucket_stats.get("判官不接", 0),
+            p3._bucket_stats.get("判官不接", 0),
+            p4._bucket_stats.get("判官不接", 0),
+            p5._bucket_stats.get("判官不接", 0),
+        )
+
+    _stats113, _logs113_noise = _with_fake_logger(_case_aud113_noise)
+    _info113_noise = [msg for lvl, msg in _logs113_noise if lvl == "INFO"]
+    _warn113_noise = [msg for lvl, msg in _logs113_noise if lvl == "WARNING"]
+    _debug113_noise = [msg for lvl, msg in _logs113_noise if lvl == "DEBUG"]
+    eq("AUD-113：常规未接话路径 0 条 INFO", _info113_noise, [])
+    eq("AUD-113：常规未接话路径 0 条 WARNING", _warn113_noise, [])
+    ok("AUD-113：常规未接话路径保留 DEBUG 追踪", any("[桶结算]" in msg and "判官不接" in msg for msg in _debug113_noise))
+    eq("AUD-113：_bucket_stats 判官不接计数仍准确累计", _stats113, (2, 1, 1, 1, 1))
+
+    # 3g) 关键动作（主动接话放行 / 取消）保持 INFO；熔断 3 连败保持 WARNING，熔断期不刷 INFO
+    def _case_aud113_important(rec):
+        umo = "snowluma:GroupMessage:1000000001"
+        now = m.now_monotonic()
+        p_go = _make_plug(_FakeProvider(high))
+        p_go._recent[umo] = [(now - 5.0, "甲", "在玩什么", {"hm": "10:00"}), (now - 2.0, "乙", "这个游戏超好玩", {"hm": "10:01"})]
+        ev_go = _EvX(umo=umo, sender="1000000002", mid="imp-1", text="这个游戏超好玩啊", wake=False)
+        asyncio.run(p_go._maybe_active(ev_go, umo, "这个游戏超好玩啊", now))
+        p_go._bucket_log(umo, "1000000002", "c1", 1, 10.0, "放行")
+        p_go._bucket_log(umo, "1000000002", "c2", 1, 10.0, "取消")
+
+        # 熔断 3 连败 → WARNING；第 4 次在熔断期 → 0 INFO
+        p_brk = _make_plug(_FakeProvider("无法解析文本"))
+        p_brk._recent[umo] = list(p_go._recent[umo])
+        for idx in range(4):
+            ev_b = _EvX(umo=umo, sender="1000000002", mid=f"brk-{idx}", text="聊聊这个话题吧", wake=False)
+            asyncio.run(p_brk._maybe_active(ev_b, umo, "聊聊这个话题吧", now + 100 + idx * 10))
+        return True
+
+    _, _logs113_imp = _with_fake_logger(_case_aud113_important)
+    _info113_imp = [msg for lvl, msg in _logs113_imp if lvl == "INFO"]
+    _warn113_imp = [msg for lvl, msg in _logs113_imp if lvl == "WARNING"]
+    ok("AUD-113：主动接话放行保留 INFO", any("主动接话（" in msg for msg in _info113_imp))
+    ok("AUD-113：桶结算「放行」保留 INFO", any("[桶结算]" in msg and "结果=放行" in msg for msg in _info113_imp))
+    ok("AUD-113：桶结算「取消」保留 INFO", any("[桶结算]" in msg and "结果=取消" in msg for msg in _info113_imp))
+    ok("AUD-113：判官 3 连败熔断保留 WARNING", any("熔断" in msg for msg in _warn113_imp))
+    ok("AUD-113：熔断期内跳过不打 INFO", not any("熔断" in msg for msg in _info113_imp))
+
+    # 4) metadata.yaml 版本升级至 v0.7.4
+    _meta74 = (PLUGIN_DIR / "metadata.yaml").read_text(encoding="utf-8")
+    ok("v0.7.4：metadata.yaml 版本为 v0.7.4", "version: v0.7.4" in _meta74)
 
     print()
     print(f"通过 {PASS} 项，失败 {FAIL} 项")
@@ -7523,13 +7857,27 @@ def _test_logkit() -> None:
     ① `sid()` 对三种 umo 形态的映射（含认不出来时的兜底）
     ② 本插件里「手里有 umo 的地方」打日志必须带上标识
     """
-    from astrbot_plugin_chat_tuning.core.logkit import sid, tag
+    from astrbot_plugin_chat_tuning.core.logkit import mask_qq, redact, sanitize, sid, tag
 
     eq("sid：群消息", sid("snowluma:GroupMessage:100002122"), "群100002122")
     eq("sid：私聊", sid("snowluma:FriendMessage:1000001551"), "私1000001551")
     eq("sid：空 → 明确占位（不是空串）", sid(""), "-")
     eq("sid：None → 明确占位", sid(None), "-")
-    eq("tag：带方括号", tag("snowluma:GroupMessage:1"), "[群1]")
+    eq("tag：短号不受打码影响", tag("snowluma:GroupMessage:1"), "[群1]")
+    eq("tag：默认打码群号（mask=True）", tag("snowluma:GroupMessage:100002122"), "[群10****22]")
+    eq("tag：默认打码私聊 QQ（mask=True）", tag("snowluma:FriendMessage:1000001551"), "[私10****51]")
+    eq("tag：显式 mask=False 保留原号", tag("snowluma:GroupMessage:100002122", mask=False), "[群100002122]")
+    eq("mask_qq：5 位以上数字打码", mask_qq("群1000000001 私12345"), "群10****01 私12****45")
+    eq("mask_qq：4 位以下不动", mask_qq("群1 端口8080"), "群1 端口8080")
+    eq("redact：Authorization 头打码", redact("Authorization: Bearer abc123456"), "Authorization: ***")
+    eq("redact：裸 Bearer 令牌打码", redact("err bearer tok_xyz7890"), "err bearer ***")
+    eq("redact：Cookie/token/api_key 打码", redact("token=abc123&api_key=k999"), "token=***&api_key=***")
+    eq("redact：None 返回空串", redact(None), "")
+    eq(
+        "sanitize：先打码纯数字凭据再打码 QQ",
+        sanitize("token=1000000001 qq=1000000002"),
+        "token=*** qq=10****02",
+    )
     # 认不出的形态不能返回空（否则等于没打标识）
     ok("sid：认不出也给出内容", sid("webchat:test:a") == "a")
     ok("sid：太长的兜底只取末 16 字", len(sid("x" * 40)) == 16)

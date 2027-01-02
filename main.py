@@ -925,7 +925,7 @@ class ChatTuningPlugin(Star):
                 Path(__file__).resolve().parent / "_conf_schema.json",
             )
         except Exception as exc:  # noqa: BLE001 - 审阅失败不影响插件加载
-            logger.warning("[config] 审阅失败（不影响插件加载）: %s", exc)
+            logger.warning("[config] 审阅失败（不影响插件加载）: %s", logkit.sanitize(exc))
         # 正在停插件（terminate 已跑、新实例即将接管）。旧实例的 holder
         # 看到它就不能再自己回复 —— 否则热重载会「旧实例回一条、新实例再回一条」。
         self._stopping = False
@@ -1328,7 +1328,7 @@ class ChatTuningPlugin(Star):
             self._last_block_reason.pop(umo, None)
         except Exception:  # noqa: BLE001 - 旧实例/测试对象可能没有该属性
             self._last_block_reason = {}
-        self._last_block_reason[umo] = str(reason or "").strip()
+        self._last_block_reason[umo] = logkit.redact(str(reason or "").strip())
 
     # ── 桶级可观测 / 候选 / 投递回滚（第一批）──────────────────────────────
 
@@ -1337,6 +1337,10 @@ class ChatTuningPlugin(Star):
         """发送者的不可逆短标签（sha1 前 8 位），新日志不打印原始 QQ 号。"""
         raw = str(sender_id or "")
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:8]
+
+    # AUD-113（CT-08）：只有需巡检的桶结算结果打 INFO；高频每消息「判官不接」降级为 DEBUG，
+    # 统计计数 `_bucket_stats` 仍照常累计供 `/调优状态` 查看。
+    _INFO_BUCKET_RESULTS = frozenset({"放行", "失败回落", "取消", "过期"})
 
     def _bucket_log(
         self,
@@ -1347,20 +1351,21 @@ class ChatTuningPlugin(Star):
         waited_ms,
         result: str,
     ) -> None:
-        """一次桶/候选结算：计数 + 一行结构化 INFO（不含原始 QQ 号）。"""
+        """一次桶/候选结算：计数 + 一行结构化日志（不含原始 QQ 号）。"""
         try:
             stats = getattr(self, "_bucket_stats", None)
             if not isinstance(stats, dict):
                 stats = {}
                 self._bucket_stats = stats
             stats[result] = int(stats.get(result, 0) or 0) + 1
-            logger.info(
+            log_fn = logger.info if result in self._INFO_BUCKET_RESULTS else logger.debug
+            log_fn(
                 f"[{logkit.tag(umo)}][chat_tuning][桶结算] token={token} "
                 f"发送者={self._sender_tag(sender)} 合并={int(count or 0)} "
                 f"等待={max(0.0, float(waited_ms or 0.0)):.0f}ms 结果={result}"
             )
         except Exception as exc:  # noqa: BLE001 - 日志/计数失败不影响主流程
-            logger.debug(f"[chat_tuning] 桶结算日志失败：{exc}")
+            logger.debug(f"[chat_tuning] 桶结算日志失败：{logkit.sanitize(exc)}")
 
     def _bucket_stats_text(self) -> str:
         stats = getattr(self, "_bucket_stats", None)
@@ -1402,6 +1407,20 @@ class ChatTuningPlugin(Star):
         try:
             event.should_call_llm(True)
         except Exception:  # noqa: BLE001 - 测试假事件可能没有这个方法
+            pass
+
+    @staticmethod
+    def _suppress_muted_wake(event) -> None:
+        """静默期压制普通 @ / 唤醒回复，不调用 stop_event 避免短路下游插件记录（AUD-038）。
+
+        - `should_call_llm(True)`：阻止 AstrBot ProcessStage 进入默认 LLM；
+        - `is_at_or_wake_command = False`：让下游 link_parse 不按唤醒主动回卡片、
+          media_memory 正常记录未触发 LLM 的视频/图片上下文，memory_growth 正常入缓冲。
+        """
+        ChatTuningPlugin._suppress_llm(event)
+        try:
+            event.is_at_or_wake_command = False
+        except Exception:  # noqa: BLE001 - 测试假事件可能只读
             pass
 
     def _drop_bucket_logged(
@@ -2092,7 +2111,7 @@ class ChatTuningPlugin(Star):
                 thread=getattr(self, "thread", None) if self.thread_on else None,
             )
         except Exception as exc:  # noqa: BLE001 - 状态坏了不能拦插件启动
-            logger.warning(f"[chat_tuning] 恢复状态失败，按全新启动继续：{exc}")
+            logger.warning(f"[chat_tuning] 恢复状态失败，按全新启动继续：{logkit.sanitize(exc)}")
             return
 
         self._recent = result.get("recent") or {}
@@ -2100,7 +2119,7 @@ class ChatTuningPlugin(Star):
         self._last_other = result.get("last_other") or {}
         for note in result.get("dropped") or []:
             # ⚠️ 丢弃必须留痕。静默丢正是这个缺陷原本最难查的地方。
-            logger.warning(f"[chat_tuning] 恢复状态时丢弃：{note}")
+            logger.warning(f"[chat_tuning] 恢复状态时丢弃：{logkit.sanitize(note)}")
         if self.deb.open_sessions():
             logger.info(
                 f"[chat_tuning] 已接续热重载前的状态："
@@ -2131,7 +2150,7 @@ class ChatTuningPlugin(Star):
             if removed:
                 logger.info(f"[chat_tuning] 启动清理遗留临时状态文件 {removed} 个")
         except Exception as exc:  # noqa: BLE001 - 清理失败不影响启动
-            logger.warning(f"[chat_tuning] 清理遗留临时状态文件失败：{exc}")
+            logger.warning(f"[chat_tuning] 清理遗留临时状态文件失败：{logkit.sanitize(exc)}")
 
     def _build_snapshot(self) -> dict:
         """在事件循环里构建快照（读内存状态要快，不能丢线程里读）。"""
@@ -2163,14 +2182,14 @@ class ChatTuningPlugin(Star):
         try:
             atomic_write_json(self._state_path, payload)
         except Exception as exc:  # noqa: BLE001 - 落盘失败不影响运行
-            logger.warning(f"[chat_tuning] 状态落盘失败：{exc}")
+            logger.warning(f"[chat_tuning] 状态落盘失败：{logkit.sanitize(exc)}")
 
     def _write_snapshot_now(self) -> None:
         """同步构建并落盘（terminate 最终写 / 没有事件循环时兜底）。"""
         try:
             payload = self._build_snapshot()
         except Exception as exc:  # noqa: BLE001 - 落盘失败不影响运行
-            logger.warning(f"[chat_tuning] 状态快照构建失败：{exc}")
+            logger.warning(f"[chat_tuning] 状态快照构建失败：{logkit.sanitize(exc)}")
             return
         self._write_payload(payload)
 
@@ -2193,7 +2212,7 @@ class ChatTuningPlugin(Star):
             self._save_task = asyncio.create_task(self._save_loop())
         except Exception as exc:  # noqa: BLE001 - 调度失败只告警
             self._save_task = None
-            logger.warning(f"[chat_tuning] 调度状态落盘失败：{exc}")
+            logger.warning(f"[chat_tuning] 调度状态落盘失败：{logkit.sanitize(exc)}")
 
     async def _save_loop(self) -> None:
         """合并写循环：构建在主线程，原子写在线程，不阻塞事件循环。"""
@@ -2203,12 +2222,12 @@ class ChatTuningPlugin(Star):
                 try:
                     payload = self._build_snapshot()
                 except Exception as exc:  # noqa: BLE001 - 快照失败只告警
-                    logger.warning(f"[chat_tuning] 状态快照构建失败：{exc}")
+                    logger.warning(f"[chat_tuning] 状态快照构建失败：{logkit.sanitize(exc)}")
                     continue
                 try:
                     await asyncio.to_thread(self._write_payload, payload)
                 except Exception as exc:  # noqa: BLE001 - 线程写失败只告警
-                    logger.warning(f"[chat_tuning] 状态落盘失败：{exc}")
+                    logger.warning(f"[chat_tuning] 状态落盘失败：{logkit.sanitize(exc)}")
         finally:
             self._save_task = None
 
@@ -2248,7 +2267,7 @@ class ChatTuningPlugin(Star):
         try:
             self._write_snapshot_now()
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[chat_tuning] 最终状态落盘失败：{exc}")
+            logger.warning(f"[chat_tuning] 最终状态落盘失败：{logkit.sanitize(exc)}")
         self._save_dirty = False
         self._save_task = None
         self.deb.clear()
@@ -2758,7 +2777,8 @@ class ChatTuningPlugin(Star):
         if event.is_at_or_wake_command:
             if muted_now:
                 logger.info(f"[{logkit.tag(umo)}][chat_tuning] 被叫闭嘴，本条不回复")
-                event.stop_event()
+                # AUD-038：不调用 stop_event()，仅压制本条回复，避免短路下游插件记录。
+                self._suppress_muted_wake(event)
                 return
             if self.part_on and is_group:
                 try:
@@ -2772,11 +2792,15 @@ class ChatTuningPlugin(Star):
                             f"[{logkit.tag(umo)}][chat_tuning] 静默期内 @ 不穿透"
                             f"（还剩 {left:.0f}s），本条不回复"
                         )
-                        event.stop_event()
+                        # AUD-038：不调用 stop_event()，让 memory_growth/link_parse/
+                        # media_memory 仍能被动记录该事件，仅压制本轮回复。
+                        self._suppress_muted_wake(event)
                         return
                     self.presence.clear_mute(umo)
                 except Exception as exc:  # noqa: BLE001
-                    logger.debug(f"[{logkit.tag(umo)}][chat_tuning] 解除静默失败：{exc}")
+                    logger.debug(
+                        f"[{logkit.tag(umo)}][chat_tuning] 解除静默失败：{logkit.sanitize(exc)}"
+                    )
             if self.debounce_on:
                 await self._debounce(event, umo, text, now)
             # 唤醒回复的记账（gate.commit）改到 after_message_sent 发送确认后提交；
@@ -2841,7 +2865,9 @@ class ChatTuningPlugin(Star):
             try:
                 await self._maybe_active(event, umo, text, now, prev_other)
             except Exception as exc:  # noqa: BLE001
-                logger.warning(f"[{logkit.tag(umo)}][chat_tuning] 主动接话判断出错，本轮跳过：{exc}")
+                logger.warning(
+                    f"[{logkit.tag(umo)}][chat_tuning] 主动接话判断出错，本轮跳过：{logkit.sanitize(exc)}"
+                )
 
     async def _debounce(self, event: AstrMessageEvent, umo: str, text: str, now: float) -> None:
         """防抖主路径（只在唤醒消息上跑）。
@@ -2888,7 +2914,7 @@ class ChatTuningPlugin(Star):
                     count0 = self.deb.count(umo, sender)
                     logger.warning(
                         f"[{logkit.tag(umo)}][chat_tuning] 发现孤儿窗口"
-                        f"（holder={holder}，已开 {now - opened:.1f}s），丢弃后重开"
+                        f"（holder={logkit.sanitize(holder)}，已开 {now - opened:.1f}s），丢弃后重开"
                     )
                     if self.deb.drop(umo, sender, token=tok0):
                         self._bucket_log(
@@ -2976,7 +3002,7 @@ class ChatTuningPlugin(Star):
                         )
                 return
             if self._extra_flag(event, _MUTE_DROP):
-                self._suppress_llm(event)
+                self._suppress_muted_wake(event)
                 return
             if self._event_is_stopped(event):
                 return
@@ -2986,7 +3012,7 @@ class ChatTuningPlugin(Star):
                 try:
                     pres = getattr(self, "presence", None)
                     if pres is not None and pres.muted_left(umo, now_monotonic()) > 0:
-                        self._suppress_llm(event)
+                        self._suppress_muted_wake(event)
                         self._drop_bucket_logged(umo, sender, token, "取消")
                         logger.info(
                             f"[{logkit.tag(umo)}][chat_tuning] 静默期内放行前复查，本条不回"
@@ -2994,7 +3020,7 @@ class ChatTuningPlugin(Star):
                         return
                 except Exception as exc:  # noqa: BLE001 - 状态机坏了不能拖垮防抖
                     logger.debug(
-                        f"[{logkit.tag(umo)}][chat_tuning] 放行前静默复查失败：{exc}"
+                        f"[{logkit.tag(umo)}][chat_tuning] 放行前静默复查失败：{logkit.sanitize(exc)}"
                     )
 
             # `take_bucket(token=token)`：只有本 token 才能取走，旧 token 绝不污染新桶。
@@ -3051,7 +3077,7 @@ class ChatTuningPlugin(Star):
         except Exception as exc:  # noqa: BLE001 - 防抖坏了不能变成「插件异常」回复
             logger.warning(
                 f"[{logkit.tag(umo)}][chat_tuning] 防抖处理异常，本条不回复"
-                f"（文本已在最近记录中）：{exc}"
+                f"（文本已在最近记录中）：{logkit.sanitize(exc)}"
             )
             waited_ms = max(0.0, (now_monotonic() - wait_started) * 1000.0)
             if token is None:
@@ -3118,7 +3144,7 @@ class ChatTuningPlugin(Star):
                             event.set_extra(_MUTE_DROP, True)
                         except Exception:  # noqa: BLE001
                             pass
-                        self._suppress_llm(event)
+                        self._suppress_muted_wake(event)
                         logger.info(
                             f"[{logkit.tag(umo)}][chat_tuning] 静默期内窗口丢弃，本条不回"
                         )
@@ -3757,16 +3783,17 @@ class ChatTuningPlugin(Star):
                 return None, f"laya 判官超时（>{timeout:.0f}s）"
             except Exception as exc:  # noqa: BLE001 - 判断失败一律保守处理
                 _note(time.monotonic() - started, False)
+                safe_exc = logkit.sanitize(exc)
                 logger.warning(
-                    f"[{logkit.tag(umo)}][chat_tuning] laya 判官失败，本轮不接话：{exc}"
+                    f"[{logkit.tag(umo)}][chat_tuning] laya 判官失败，本轮不接话：{safe_exc}"
                 )
-                return None, f"laya 判断失败：{exc}"
+                return None, f"laya 判断失败：{safe_exc}"
             _note(time.monotonic() - started, True)
             # Laya 只输出五维 + must/question，没有 grounded/adds：
             # 缺省按 True 处理，保持旧行为（Laya 已停用，仅留回滚兼容）。
             scores.setdefault("_grounded", True)
             scores.setdefault("_adds", True)
-            return scores, reason
+            return scores, logkit.sanitize(reason)
 
         try:
             provider = await self._judge_provider(event)
@@ -3786,15 +3813,22 @@ class ChatTuningPlugin(Star):
             return None, f"判断超时（>{timeout:.0f}s）"
         except Exception as exc:  # noqa: BLE001 - 判断失败一律保守处理
             _note(time.monotonic() - started, False)
-            logger.warning(f"[{logkit.tag(umo)}][chat_tuning] 判断模型调用失败，本轮不接话：{exc}")
-            return None, f"判断失败：{exc}"
+            safe_exc = logkit.sanitize(exc)
+            logger.warning(
+                f"[{logkit.tag(umo)}][chat_tuning] 判断模型调用失败，本轮不接话：{safe_exc}"
+            )
+            return None, f"判断失败：{safe_exc}"
 
         duration = time.monotonic() - started
         raw = getattr(resp, "completion_text", "") or ""
         scores = parse_scores(raw)
         if scores is None:
             _note(duration, False)
-            return None, f"判断输出无法解析：{raw[:60]}"
+            # AUD-051：模型原文不进日志与状态，仅记长度与不可逆短哈希。
+            raw_digest = hashlib.sha1(
+                raw.encode("utf-8", errors="replace")
+            ).hexdigest()[:8]
+            return None, f"判断输出无法解析（len={len(raw)}，sha1={raw_digest}）"
         _note(duration, True)
         # A6 契约：`question` 不在 `parse_scores` 的五维口径里（它只认五维 +
         # must），这里单独补一个键，与 Laya 路径的 `scores["_question"]` 同名同义，
@@ -3804,7 +3838,7 @@ class ChatTuningPlugin(Star):
         # 缺失时按 True（旧判官/旧输出兼容），由 `_maybe_active` 决定是否启用闸门。
         scores["_grounded"] = judge_bool_field(raw, "grounded", True)
         scores["_adds"] = judge_bool_field(raw, "adds", True)
-        return scores, extract_reason(raw)
+        return scores, logkit.sanitize(extract_reason(raw))
 
     async def _judge_provider(self, event: AstrMessageEvent):
         """取判断用的 provider。配置了 id 就用它，否则用当前会话的。"""
@@ -3813,11 +3847,13 @@ class ChatTuningPlugin(Star):
             provider = self.context.get_provider_by_id(pid)
             if provider is not None:
                 return provider
-            logger.warning(f"[chat_tuning] 判断模型 {pid} 不存在，退回当前会话模型")
+            logger.warning(
+                f"[chat_tuning] 判断模型 {logkit.sanitize(pid)} 不存在，退回当前会话模型"
+            )
         try:
             return await self.context.get_using_provider_async(event.unified_msg_origin)
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[chat_tuning] 取不到当前会话模型：{exc}")
+            logger.warning(f"[chat_tuning] 取不到当前会话模型：{logkit.sanitize(exc)}")
             return None
 
     async def _maybe_active(
@@ -3910,7 +3946,7 @@ class ChatTuningPlugin(Star):
                 if inflight.get(umo) is not None:
                     blocked = "判官在途（同会话上一次判断未返回）"
                     self._note_block(umo, blocked)
-                    logger.info(
+                    logger.debug(
                         f"[{logkit.tag(umo)}][chat_tuning] 不主动接话（{blocked}）"
                     )
                     self._settle_candidate(cand, "判官不接")
@@ -3932,7 +3968,7 @@ class ChatTuningPlugin(Star):
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - 判官异常按未返回处理
-                    scores, reason = None, f"判官异常：{exc}"
+                    scores, reason = None, f"判官异常：{logkit.sanitize(exc)}"
                 finally:
                     inflight.pop(umo, None)
                 if self._candidate_aborted(cand):
@@ -3951,7 +3987,9 @@ class ChatTuningPlugin(Star):
                         logger.info(f"[{logkit.tag(umo)}][chat_tuning] {detail}")
                     else:
                         self._note_block(umo, reason)
-                        logger.info(f"[{logkit.tag(umo)}][chat_tuning] 不主动接话：{reason}")
+                        logger.debug(
+                            f"[{logkit.tag(umo)}][chat_tuning] 不主动接话：{reason}"
+                        )
                         self._settle_candidate(cand, "判官不接")
                         return
                 else:
@@ -4045,7 +4083,7 @@ class ChatTuningPlugin(Star):
                         ):
                             blocked = f"语境不清（grounded=false{gate_note}）"
                             self._note_block(umo, blocked)
-                            logger.info(
+                            logger.debug(
                                 f"[{logkit.tag(umo)}][chat_tuning] 不主动接话：{blocked} "
                                 f"{detail} {reason}".rstrip()
                             )
@@ -4059,7 +4097,7 @@ class ChatTuningPlugin(Star):
                         ):
                             blocked = f"没找到可补的话头（adds=false{gate_note}）"
                             self._note_block(umo, blocked)
-                            logger.info(
+                            logger.debug(
                                 f"[{logkit.tag(umo)}][chat_tuning] 不主动接话：{blocked} "
                                 f"{detail} {reason}".rstrip()
                             )
@@ -4075,7 +4113,7 @@ class ChatTuningPlugin(Star):
                                 )
                             else:
                                 self._note_block(umo, f"{detail} {reason}")
-                                logger.info(
+                                logger.debug(
                                     f"[{logkit.tag(umo)}][chat_tuning] 不主动接话："
                                     f"{detail} {reason}".rstrip()
                                 )
@@ -4115,7 +4153,7 @@ class ChatTuningPlugin(Star):
                         logger.debug(
                             f"[{logkit.tag(umo)}][chat_tuning] must 也受频率闸门约束：{blocked}"
                         )
-                    logger.info(
+                    logger.debug(
                         f"[{logkit.tag(umo)}][chat_tuning] 不主动接话（{blocked}）："
                         f"{detail} {reason}".rstrip()
                     )
@@ -4175,7 +4213,7 @@ class ChatTuningPlugin(Star):
                     return
                 if not got:
                     self._note_block(umo, "等不到气口")
-                    logger.info(
+                    logger.debug(
                         f"[{logkit.tag(umo)}][chat_tuning] 不主动接话：等不到气口"
                         f"（{format_plan(plan)}）{detail}"
                     )
@@ -4212,7 +4250,7 @@ class ChatTuningPlugin(Star):
                 and now_monotonic() - last < gap_seconds
             ):
                 self._note_block(umo, "等待期间又有人说话，本轮放弃")
-                logger.info(
+                logger.debug(
                     f"[{logkit.tag(umo)}][chat_tuning] 不主动接话：等待期间又有人说话，本轮放弃"
                 )
                 self._settle_candidate(cand, "判官不接")
@@ -4259,7 +4297,7 @@ class ChatTuningPlugin(Star):
             raise
         except Exception as exc:  # noqa: BLE001 - 主动接话失败不能抛到框架
             logger.warning(
-                f"[{logkit.tag(umo)}][chat_tuning] 主动接话判断出错，本轮跳过：{exc}"
+                f"[{logkit.tag(umo)}][chat_tuning] 主动接话判断出错，本轮跳过：{logkit.sanitize(exc)}"
             )
             if not cand.settled and not cand.delivered:
                 self._settle_candidate(cand, "失败回落")
@@ -4416,15 +4454,16 @@ class ChatTuningPlugin(Star):
                     min_interval=min_interval,
                 )
             except Exception as exc:  # noqa: BLE001 - 预占异常按被拦处理
+                safe_exc = logkit.sanitize(exc)
                 logger.warning(
-                    f"[{logkit.tag(umo)}][chat_tuning] 频率闸门预占失败：{exc}"
+                    f"[{logkit.tag(umo)}][chat_tuning] 频率闸门预占失败：{safe_exc}"
                 )
-                ok, why = False, f"预占异常：{exc}"
+                ok, why = False, f"预占异常：{safe_exc}"
             if not ok:
                 blocked = str(why or "已有待发回复（等待发送确认）")
                 self._note_block(umo, blocked)
                 self._settle_candidate(cand, "判官不接")
-                logger.info(
+                logger.debug(
                     f"[{logkit.tag(umo)}][chat_tuning] 不主动接话（{blocked}）："
                     f"{detail} {reason}".rstrip()
                 )
@@ -4454,7 +4493,7 @@ class ChatTuningPlugin(Star):
             )
         except Exception as exc:  # noqa: BLE001 - reserve 后交付失败必须回滚
             logger.warning(
-                f"[{logkit.tag(umo)}][chat_tuning] 交付设置失败，回滚预占：{exc}"
+                f"[{logkit.tag(umo)}][chat_tuning] 交付设置失败，回滚预占：{logkit.sanitize(exc)}"
             )
             try:
                 event.is_at_or_wake_command = was_wake
@@ -5046,7 +5085,7 @@ class ChatTuningPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             logger.debug(f"[chat_tuning] 回复提交后调度落盘失败：{exc}")
         if gate_ok:
-            logger.info(
+            logger.debug(
                 f"[{logkit.tag(umo)}][chat_tuning] 回复已发出，提交状态（{kind or 'wake'}）"
             )
 
@@ -5245,7 +5284,7 @@ class ChatTuningPlugin(Star):
                 if split_count:
                     result.chain = new_chain
                     chain = new_chain
-                    logger.info(
+                    logger.debug(
                         f"[{logkit.tag(event.unified_msg_origin)}][chat_tuning] "
                         f"长回复拆成多条发（{split_count} 段）"
                     )
