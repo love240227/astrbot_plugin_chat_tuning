@@ -200,8 +200,22 @@ class ThreadTracker:
 
     # ── 落盘 ────────────────────────────────────────────────────────────────
 
-    def snapshot(self, clock) -> dict:
+    def prune(self, now: float) -> int:
+        """清理已过 TTL 的陈旧话题窗口，返回移除的会话数。"""
+        now_val = float(now)
+        expired = [
+            umo
+            for umo, state in self._states.items()
+            if (now_val - state.last_bot_at) > self.ttl_seconds
+        ]
+        for umo in expired:
+            self._states.pop(umo, None)
+        return len(expired)
+
+    def snapshot(self, clock, now: float | None = None) -> dict:
         """转墙钟存盘；只存续接必需的字段。"""
+        if now is not None:
+            self.prune(now)
         out: dict[str, dict] = {}
         for umo, state in self._states.items():
             out[umo] = {

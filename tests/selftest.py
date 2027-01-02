@@ -4654,8 +4654,9 @@ def main() -> int:
         asyncio.run(p_ph.remember_bot_reply(ev_ph, _Resp(placeholder)))
         asyncio.run(_after_sent(p_ph, ev_ph))
         ok(
-            f"失败占位[{idx_ph}]：after_message_sent 不提交（预占仍在、无我/thread）",
-            "待发" in p_ph.gate.block_reason(umo_ph, m.now_monotonic(), ignore_cooldown=True, min_interval=0)
+            f"失败占位[{idx_ph}]：after_message_sent 不提交并立即释放预占（无我/thread）",
+            p_ph.gate.block_reason(umo_ph, m.now_monotonic(), ignore_cooldown=True, min_interval=0) == ""
+            and p_ph.gate.cooldown_left(umo_ph, m.now_monotonic()) == 0.0
             and not any(r[1] == "我" for r in p_ph._recent[umo_ph])
             and not p_ph.thread.has_state(umo_ph),
         )
@@ -6916,6 +6917,145 @@ def main() -> int:
         import shutil as _shutil_clean
 
         _shutil_clean.rmtree(_tmp_clean, ignore_errors=True)
+
+    # ── v0.7.3：DELTA-01/02/03/04/05/18 回归 ────────────────────────────────
+    print("== 44. v0.7.3 核心缺陷修复回归 ==")
+    # 1) DELTA-01：星期映射 0=周一..6=周日
+    import json as _json73
+    import time as _time73
+    from astrbot.core.provider.entities import ProviderRequest as _PR73
+    _p_wd = m.ChatTuningPlugin(None, {"enabled": True, "group_rules": {"enable": False}, "identity": {"enable": False}})
+    _orig_localtime = m.time.localtime
+    try:
+        for _wday, _expect_wd in enumerate(("周一", "周二", "周三", "周四", "周五", "周六", "周日")):
+            _ts_struct = _time73.struct_time((2027, 1, 4 + _wday, 10, 30, 0, _wday, 4 + _wday, -1))
+            m.time.localtime = lambda *_a, _s=_ts_struct: _s
+            _ev_wd = _EvX(umo="g-wd", sender="u1", name="甲", mid=f"wd-{_wday}", text="早", wake=True)
+            _req_wd = _PR73(prompt="早")
+            asyncio.run(_p_wd.inject_context(_ev_wd, _req_wd))
+            _parts_txt = " ".join(str(getattr(pt, "text", "")) for pt in _req_wd.extra_user_content_parts)
+            contains(f"DELTA-01：tm_wday={_wday} 注入 {_expect_wd}", _parts_txt, f"现在是 {_expect_wd} 10:30")
+    finally:
+        m.time.localtime = _orig_localtime
+
+    # 2) DELTA-02：commit_sent_reply 在 result=None / 非 LLM / 空链时释放 ReplyGate 预占
+    for _case_name, _res_obj in (
+        ("result为None", None),
+        ("非LLM结果", type("_NonLlm", (), {"chain": [m.Plain(text="hi")], "is_llm_result": lambda self: False})()),
+        ("空链", type("_EmptyLlm", (), {"chain": [], "is_llm_result": lambda self: True})()),
+    ):
+        _p_rg = _make_plug(_FakeProvider(high))
+        _umo_rg = f"g-rg-{_case_name}"
+        _p_rg._recent = {_umo_rg: [(1000.0, "甲", "在聊游戏", {})]}
+        _p_rg.thread = ThreadTracker()
+        _ev_rg = _EvX(umo=_umo_rg, sender="u1", name="甲", mid=f"rg-{_case_name}", text="这个游戏真好玩", wake=False)
+        asyncio.run(_p_rg._maybe_active(_ev_rg, _umo_rg, "这个游戏真好玩", 1000.0, None))
+        ok(f"DELTA-02({_case_name})：交付后已预占", "待发" in _p_rg.gate.block_reason(_umo_rg, m.now_monotonic(), ignore_cooldown=True, min_interval=0))
+        _ev_rg._result = _res_obj
+        asyncio.run(_after_sent(_p_rg, _ev_rg))
+        eq(
+            f"DELTA-02({_case_name})：after_message_sent 立即释放预占",
+            _p_rg.gate.block_reason(_umo_rg, m.now_monotonic(), ignore_cooldown=True, min_interval=0),
+            "",
+        )
+
+    # 3) DELTA-03：humanize_reply 延迟期间进入静默期 → 清空 chain 并回滚预占
+    _p_hum = _make_plug(_FakeProvider(high))
+    _p_hum.config["humanize"] = {"enable": True, "group_only": True, "split_long": False, "typing_min_ms": 100, "typing_max_ms": 100}
+    _umo_hum = "g-hum-mute"
+    _p_hum._recent = {_umo_hum: [(1000.0, "甲", "在聊游戏", {})]}
+    _ev_hum = _EvX(umo=_umo_hum, sender="u1", name="甲", mid="hum-1", text="这个游戏真好玩", wake=False)
+    asyncio.run(_p_hum._maybe_active(_ev_hum, _umo_hum, "这个游戏真好玩", 1000.0, None))
+    _ev_hum._result = _ResFake("这是一句拟人化延迟测试回复")
+
+    async def _sleep_and_mute(_sec: float) -> None:
+        _p_hum.presence.note_mute(_umo_hum, m.now_monotonic())
+
+    _p_hum._sleep = _sleep_and_mute
+    asyncio.run(_p_hum.humanize_reply(_ev_hum))
+    eq("DELTA-03：humanize 延迟期被闭嘴后清空 chain", _ev_hum._result.chain, [])
+    eq(
+        "DELTA-03：humanize 延迟期被闭嘴后释放 ReplyGate 预占",
+        _p_hum.gate.block_reason(_umo_hum, m.now_monotonic(), ignore_cooldown=True, min_interval=0),
+        "",
+    )
+
+    # 4) DELTA-04：管理员闭嘴立即取消在途候选且不并入候选
+    _p_mc = m.ChatTuningPlugin(None, {"enabled": True, "participation": {"enable": True, "mute_words": "闭嘴"}})
+    _umo_mc = "g-mute-cand"
+    _cand_mc = m._Candidate(
+        key=(_umo_mc, "u_admin"),
+        token="c-mc",
+        holder_eid="mc-0",
+        event=None,
+        sender_id="u_admin",
+        sender_name="管理",
+        items=[("管理", "聊两句")],
+        stage="judging",
+        opened_at=m.now_monotonic(),
+    )
+    _p_mc._candidates[(_umo_mc, "u_admin")] = _cand_mc
+    _ev_mc = _EvX(umo=_umo_mc, sender="u_admin", name="管理", mid="mc-1", text="闭嘴", wake=True)
+    _ev_mc.role = "admin"
+    _ev_mc.is_admin = lambda: True
+
+    async def _run_mc():
+        async for _ in _p_mc.on_message(_ev_mc):
+            pass
+
+    asyncio.run(_run_mc())
+    ok("DELTA-04：管理员闭嘴立即取消在途候选", _cand_mc.cancelled is True and _cand_mc.settled is True)
+    ok("DELTA-04：管理员闭嘴触发 stop_event 而非并入候选", _ev_mc.stopped is True)
+    ok("DELTA-04：管理员闭嘴写入静默期", _p_mc.presence.muted_left(_umo_mc, m.now_monotonic()) > 0)
+
+    # 5) DELTA-05：Presence/ThreadTracker/ReplyGate snapshot(clock, now) 裁剪过期项 + Clock 防漂移
+    from astrbot_plugin_chat_tuning.core.persist import Clock as _Clock73
+    _c73 = _Clock73()
+    _now73 = m.now_monotonic()
+    _pr73 = Presence(mute_minutes=1.0)
+    _pr73.note_mute("g-old", _now73 - 120.0)
+    _pr73.note_mute("g-live", _now73 - 10.0)
+    _pr_snap = _pr73.snapshot(_c73, now=_now73)
+    eq("DELTA-05：Presence.snapshot(clock, now) 裁掉过期静音", sorted(_pr_snap["muted"].keys()), ["g-live"])
+
+    _th73 = ThreadTracker(ttl_seconds=60.0)
+    _th73.note_bot("g-old", _now73 - 120.0, "旧话题")
+    _th73.note_bot("g-live", _now73 - 10.0, "新话题")
+    _th_snap = _th73.snapshot(_c73, now=_now73)
+    eq("DELTA-05：ThreadTracker.snapshot(clock, now) 裁掉过期话题", sorted(_th_snap.keys()), ["g-live"])
+
+    _gt73 = ReplyGate(min_interval=10.0, cooldown=60.0)
+    _gt73.note_reply("g-old", _now73 - 120.0)
+    _gt73.note_reply("g-live", _now73 - 10.0)
+    _gt_snap = _gt73.snapshot(_c73, now=_now73)
+    eq("DELTA-05：ReplyGate.snapshot(clock, now) 裁掉已过冷却会话", sorted(_gt_snap.keys()), ["g-live"])
+
+    _orig_wall_t = _time73.time
+    try:
+        _time73.time = lambda: 2_000_000_000.0
+        _w_jump = _c73.wall(_time73.monotonic())
+    finally:
+        _time73.time = _orig_wall_t
+    ok("DELTA-05：Clock.wall 跟随实时墙钟（不因构造期 offset 漂移）", abs(_w_jump - 2_000_000_000.0) < 1.0)
+
+    # 6) DELTA-18：threshold_low/high 代码默认与 schema 一致
+    _schema73 = _json73.loads((PLUGIN_DIR / "_conf_schema.json").read_text(encoding="utf-8"))
+    _ar_items = _schema73["active_reply"]["items"]
+    eq(
+        "DELTA-18：DEFAULT_THRESHOLD_LOW 与 schema 一致",
+        m.DEFAULT_THRESHOLD_LOW,
+        _ar_items["threshold_low"]["default"],
+    )
+    eq(
+        "DELTA-18：DEFAULT_THRESHOLD_HIGH 与 schema 一致",
+        m.DEFAULT_THRESHOLD_HIGH,
+        _ar_items["threshold_high"]["default"],
+    )
+    eq(
+        "DELTA-18：dynamic_threshold 缺省低/高阈值与 schema 一致",
+        (dynamic_threshold(0.6, 0.0, enable=True), dynamic_threshold(0.6, 1.0, enable=True)),
+        (0.56, 0.61),
+    )
 
     print()
     print(f"通过 {PASS} 项，失败 {FAIL} 项")

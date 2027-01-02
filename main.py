@@ -313,6 +313,8 @@ from .core.debounce import (
 from .core.decide import (
     DEFAULT_ADDRESS_ALIASES,
     DEFAULT_SCALES,
+    DEFAULT_THRESHOLD_HIGH,
+    DEFAULT_THRESHOLD_LOW,
     DEFAULT_WEIGHTS,
     ActivityTracker,
     JudgeBreaker,
@@ -1709,6 +1711,11 @@ class ChatTuningPlugin(Star):
     def _rollback_delivery(self, event, reason: str = "") -> bool:
         """回复未发出：释放 gate 预占、候选记失败回落、取消看门狗。"""
         try:
+            if bool(event.get_extra(_CT_SENT_RESOLVED, False)):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+        try:
             umo = str(getattr(event, "unified_msg_origin", "") or "")
         except Exception:  # noqa: BLE001
             return False
@@ -2029,8 +2036,8 @@ class ChatTuningPlugin(Star):
                 + " ".join(f"{k}={v:.2f}" for k, v in w.items())
                 + f" 阈值={self._base_threshold():.2f}"
                 + (
-                    f"（动态 {self._num('active_reply', 'threshold_low', 0.60):.2f}"
-                    f"~{self._num('active_reply', 'threshold_high', 0.85):.2f}）"
+                    f"（动态 {self._num('active_reply', 'threshold_low', DEFAULT_THRESHOLD_LOW):.2f}"
+                    f"~{self._num('active_reply', 'threshold_high', DEFAULT_THRESHOLD_HIGH):.2f}）"
                     if self._flag("active_reply", "dynamic_threshold", True)
                     else "（固定）"
                 )
@@ -2693,6 +2700,7 @@ class ChatTuningPlugin(Star):
         cand = candidates.get((umo, sender)) if isinstance(candidates, dict) else None
         cand_active = (
             cand is not None
+            and not muted_now
             and not getattr(cand, "settled", False)
             and not getattr(cand, "delivered", False)
             and not getattr(cand, "cancelled", False)
@@ -3349,6 +3357,10 @@ class ChatTuningPlugin(Star):
         except Exception as exc:  # noqa: BLE001 - 清窗口失败不能拦静默
             logger.debug(f"[{logkit.tag(umo)}][chat_tuning] 闭嘴清窗口失败：{exc}")
         try:
+            self._cancel_candidates_for_mute(umo)
+        except Exception as exc:  # noqa: BLE001 - 清在途候选失败不能拦静默
+            logger.debug(f"[{logkit.tag(umo)}][chat_tuning] 闭嘴清在途候选失败：{exc}")
+        try:
             self._schedule_save()
         except Exception as exc:  # noqa: BLE001 - 落盘调度失败不能拦静默
             logger.debug(f"[{logkit.tag(umo)}][chat_tuning] 闭嘴状态落盘调度失败：{exc}")
@@ -3397,6 +3409,24 @@ class ChatTuningPlugin(Star):
                     f"[{logkit.tag(umo)}][chat_tuning] 闭嘴清桶失败：{exc}"
                 )
         return dropped_any
+
+    def _cancel_candidates_for_mute(self, umo: str) -> int:
+        """闭嘴指令立即取消该会话所有在途候选，避免继续浪费判官调用。"""
+        candidates = getattr(self, "_candidates", None)
+        if not isinstance(candidates, dict):
+            return 0
+        cancelled = 0
+        for key, cand in list(candidates.items()):
+            if not isinstance(key, tuple) or len(key) < 1 or key[0] != umo:
+                continue
+            if cand is None or getattr(cand, "settled", False) or getattr(
+                cand, "delivered", False
+            ):
+                continue
+            cand.cancelled = True
+            self._settle_candidate(cand, "取消")
+            cancelled += 1
+        return cancelled
 
     def _base_threshold(self) -> float:
         return self._num("active_reply", "base_threshold", 0.6)
@@ -3983,8 +4013,8 @@ class ChatTuningPlugin(Star):
                         self._base_threshold(),
                         density,
                         enable=self._flag("active_reply", "dynamic_threshold", True),
-                        low=self._num("active_reply", "threshold_low", 0.60),
-                        high=self._num("active_reply", "threshold_high", 0.85),
+                        low=self._num("active_reply", "threshold_low", DEFAULT_THRESHOLD_LOW),
+                        high=self._num("active_reply", "threshold_high", DEFAULT_THRESHOLD_HIGH),
                     )
                     threshold = min(1.0, max(0.0, threshold))
 
@@ -4716,7 +4746,7 @@ class ChatTuningPlugin(Star):
         # 不写进 `system_prompt`（会打掉 prompt cache），也不进会话历史。
         try:
             now_local = time.localtime()
-            wd = ("周日", "周一", "周二", "周三", "周四", "周五", "周六")[
+            wd = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")[
                 now_local.tm_wday
             ]
             hh, mm = now_local.tm_hour, now_local.tm_min
@@ -4876,19 +4906,24 @@ class ChatTuningPlugin(Star):
         try:
             result = event.get_result()
         except Exception:  # noqa: BLE001
+            self._rollback_delivery(event, "获取发送结果异常")
             return
         if result is None:
+            self._rollback_delivery(event, "发送结果为空")
             return
         try:
             if not result.is_llm_result():
+                self._rollback_delivery(event, "非 LLM 回复结果")
                 return
         except Exception:  # noqa: BLE001
+            self._rollback_delivery(event, "检查 LLM 回复类型异常")
             return
         try:
             chain = getattr(result, "chain", None)
         except Exception:  # noqa: BLE001
             chain = None
         if not chain:
+            self._rollback_delivery(event, "回复内容为空")
             return
         chain_text = self._result_plain_text(result)
         try:
@@ -4901,6 +4936,7 @@ class ChatTuningPlugin(Star):
         if self._is_fail_placeholder(chain_text) or self._is_fail_placeholder(
             pending_text
         ):
+            self._rollback_delivery(event, "LLM 失败占位回复")
             return
 
         active_hint = False
@@ -5227,6 +5263,24 @@ class ChatTuningPlugin(Star):
             )
             if delay > 0:
                 await getattr(self, "_sleep", asyncio.sleep)(delay / 1000.0)
+                if getattr(self, "_stopping", False):
+                    return
+                if (
+                    self.part_on
+                    and event.get_message_type() == MessageType.GROUP_MESSAGE
+                    and self.presence.muted_left(
+                        event.unified_msg_origin, now_monotonic()
+                    )
+                    > 0
+                    and not self._flag("participation", "mute_at_penetrate", False)
+                ):
+                    result.chain = []
+                    self._rollback_delivery(event, "拟人化延迟期间进入静默期，发送前拦截")
+                    logger.info(
+                        f"[{logkit.tag(event.unified_msg_origin)}][chat_tuning] "
+                        "拟人化延迟期间进入静默期，发送前拦截"
+                    )
+                    return
                 logger.debug(
                     f"[{logkit.tag(event.unified_msg_origin)}][chat_tuning] "
                     f"发送前等 {delay:.0f}ms（{len(body)} 字）"
@@ -5289,8 +5343,8 @@ class ChatTuningPlugin(Star):
                 self._base_threshold(),
                 density,
                 enable=self._flag("active_reply", "dynamic_threshold", True),
-                low=self._num("active_reply", "threshold_low", 0.60),
-                high=self._num("active_reply", "threshold_high", 0.85),
+                low=self._num("active_reply", "threshold_low", DEFAULT_THRESHOLD_LOW),
+                high=self._num("active_reply", "threshold_high", DEFAULT_THRESHOLD_HIGH),
             )
             judge_times = list(getattr(self, "_judge_times", []) or [])
             if judge_times:
@@ -5477,8 +5531,8 @@ class ChatTuningPlugin(Star):
             self._base_threshold(),
             density,
             enable=self._flag("active_reply", "dynamic_threshold", True),
-            low=self._num("active_reply", "threshold_low", 0.60),
-            high=self._num("active_reply", "threshold_high", 0.85),
+            low=self._num("active_reply", "threshold_low", DEFAULT_THRESHOLD_LOW),
+            high=self._num("active_reply", "threshold_high", DEFAULT_THRESHOLD_HIGH),
         )
         threshold = min(1.0, max(0.0, threshold))
         lines.append(
